@@ -1,0 +1,129 @@
+//! Shared single-pointer input logic (mouse / touch), split from the
+//! `android_main` touch drain so Linux and web can reuse it.
+//!
+//! Contains EXACTLY the existing single-pointer behaviour for both
+//! situations: (a) menu hidden and no modal — widget touch + hold detector
+//! + conditional egui events in Widgets display mode; (b) the egui-only
+//! branch (hold cancelled, egui pointer events). Multi-touch GOES pinch
+//! stays in `android_main`. Mentions no egl/AndroidApp/MotionAction/
+//! InputEvent.
+
+use crate::ui::GestureEvent;
+
+/// Single-pointer event phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+use crate::frame_state::FrameState;
+
+impl FrameState {
+    /// Routes a single pointer event.
+    ///
+    /// Returns the gesture detected on `Up` (only in the hidden-menu
+    /// branch), mirroring the old `pending_gesture` yield.
+    pub fn on_pointer(
+        &mut self,
+        phase: PointerPhase,
+        x: f32,
+        y: f32,
+        modal_open: bool,
+        screen_width: i32,
+    ) -> Option<GestureEvent> {
+        let pos = egui::pos2(x, y);
+
+        if self.overlay_mode == crate::ui::OverlayMode::Hidden && !modal_open {
+            match phase {
+                PointerPhase::Down => {
+                    self.widget_state.on_touch_down(x, y);
+                    if !self.widget_state.is_holding_or_dragging() {
+                        self.hold.on_down(x, y);
+                    }
+                    if self.cfg.display_mode == crate::config::DisplayMode::Widgets {
+                        self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                        self.raw_input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+                PointerPhase::Move => {
+                    self.widget_state.on_touch_move(x, y);
+                    if !self.widget_state.is_holding_or_dragging() {
+                        self.hold.on_move(x, y);
+                    } else {
+                        self.hold.cancel();
+                    }
+                    if self.cfg.display_mode == crate::config::DisplayMode::Widgets {
+                        self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                    }
+                }
+                PointerPhase::Up => {
+                    let was_widget_drag = self.widget_state.is_holding_or_dragging();
+                    self.widget_state.on_touch_up();
+                    if !was_widget_drag {
+                        if let Some(gev) = self.hold.on_up(x, y, screen_width.max(1) as f32) {
+                            return Some(gev);
+                        }
+                    } else {
+                        self.hold.cancel();
+                    }
+                    if self.cfg.display_mode == crate::config::DisplayMode::Widgets {
+                        self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                        self.raw_input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+                PointerPhase::Cancel => {
+                    self.widget_state.on_touch_up();
+                    self.hold.cancel();
+                    if self.cfg.display_mode == crate::config::DisplayMode::Widgets {
+                        self.raw_input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+            None
+        } else {
+            self.hold.cancel();
+            match phase {
+                PointerPhase::Down => {
+                    self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                    self.raw_input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                PointerPhase::Move => {
+                    self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    self.raw_input.events.push(egui::Event::PointerMoved(pos));
+                    self.raw_input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            None
+        }
+    }
+}

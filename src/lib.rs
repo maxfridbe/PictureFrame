@@ -13,6 +13,7 @@ mod icons;
 mod mdns;
 mod net_services;
 mod photos;
+mod pointer;
 mod quickshare;
 mod radio;
 mod renderer;
@@ -405,66 +406,15 @@ pub fn android_main(app: AndroidApp) {
                     let pos = egui::pos2(x, y);
 
                     if st.overlay_mode == OverlayMode::Hidden && !modal_open {
-                        match action {
-                            MotionAction::Down => {
-                                st.widget_state.on_touch_down(x, y);
-                                if !st.widget_state.is_holding_or_dragging() {
-                                    st.hold.on_down(x, y);
-                                }
-                                if st.cfg.display_mode == DisplayMode::Widgets {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    st.raw_input.events.push(egui::Event::PointerButton {
-                                        pos,
-                                        button: egui::PointerButton::Primary,
-                                        pressed: true,
-                                        modifiers: egui::Modifiers::NONE,
-                                    });
-                                }
-                            }
-                            MotionAction::Move => {
-                                st.widget_state.on_touch_move(x, y);
-                                if !st.widget_state.is_holding_or_dragging() {
-                                    st.hold.on_move(x, y);
-                                } else {
-                                    st.hold.cancel();
-                                }
-                                if st.cfg.display_mode == DisplayMode::Widgets {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                }
-                            }
-                            MotionAction::Up => {
-                                let was_widget_drag = st.widget_state.is_holding_or_dragging();
-                                st.widget_state.on_touch_up();
-                                if !was_widget_drag {
-                                    if let Some(gev) = st.hold.on_up(x, y, gfx.width.max(1) as f32) {
-                                        pending_gesture = Some(gev);
-                                    }
-                                } else {
-                                    st.hold.cancel();
-                                }
-                                if st.cfg.display_mode == DisplayMode::Widgets {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    st.raw_input.events.push(egui::Event::PointerButton {
-                                        pos,
-                                        button: egui::PointerButton::Primary,
-                                        pressed: false,
-                                        modifiers: egui::Modifiers::NONE,
-                                    });
-                                }
-                            }
-                            MotionAction::Cancel => {
-                                st.widget_state.on_touch_up();
-                                st.hold.cancel();
-                                if st.cfg.display_mode == DisplayMode::Widgets {
-                                    st.raw_input.events.push(egui::Event::PointerButton {
-                                        pos,
-                                        button: egui::PointerButton::Primary,
-                                        pressed: false,
-                                        modifiers: egui::Modifiers::NONE,
-                                    });
-                                }
-                            }
-                            _ => {}
+                        let phase = match action {
+                            MotionAction::Down => Some(pointer::PointerPhase::Down),
+                            MotionAction::Move => Some(pointer::PointerPhase::Move),
+                            MotionAction::Up => Some(pointer::PointerPhase::Up),
+                            MotionAction::Cancel => Some(pointer::PointerPhase::Cancel),
+                            _ => None,
+                        };
+                        if let Some(phase) = phase {
+                            pending_gesture = st.on_pointer(phase, x, y, modal_open, gfx.width);
                         }
                     } else {
                         st.hold.cancel();
@@ -506,29 +456,16 @@ pub fn android_main(app: AndroidApp) {
                             if me.pointer_count() < 2 {
                                 st.prev_pinch_dist = None;
                             }
-                            match action {
-                                MotionAction::Down => {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    st.raw_input.events.push(egui::Event::PointerButton {
-                                        pos,
-                                        button: egui::PointerButton::Primary,
-                                        pressed: true,
-                                        modifiers: egui::Modifiers::NONE,
-                                    });
-                                }
-                                MotionAction::Move => {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                }
+                            let phase = match action {
+                                MotionAction::Down => Some(pointer::PointerPhase::Down),
+                                MotionAction::Move => Some(pointer::PointerPhase::Move),
                                 MotionAction::Up | MotionAction::Cancel => {
-                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    st.raw_input.events.push(egui::Event::PointerButton {
-                                        pos,
-                                        button: egui::PointerButton::Primary,
-                                        pressed: false,
-                                        modifiers: egui::Modifiers::NONE,
-                                    });
+                                    Some(pointer::PointerPhase::Up)
                                 }
-                                _ => {}
+                                _ => None,
+                            };
+                            if let Some(phase) = phase {
+                                st.on_pointer(phase, x, y, modal_open, gfx.width);
                             }
                         }
                     }
