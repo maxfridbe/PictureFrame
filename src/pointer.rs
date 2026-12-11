@@ -126,4 +126,14 @@ impl FrameState {
             None
         }
     }
+
+    /// Routes a mouse-wheel scroll delta (pixels) to egui.
+    ///
+    /// egui turns this into `Event::MouseWheel`, which its `ScrollArea`s
+    /// consume (settings screen, calendar editor).
+    pub fn on_scroll(&mut self, dy: f32) {
+        self.raw_input
+            .events
+            .push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -dy), modifiers: egui::Modifiers::NONE });
+    }
 }

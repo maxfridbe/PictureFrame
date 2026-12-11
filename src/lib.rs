@@ -10,6 +10,10 @@ mod frame_pre;
 mod frame_state;
 mod gfx;
 mod icons;
+#[cfg(all(feature = "linux", not(target_os = "android")))]
+mod linux_main;
+#[cfg(all(feature = "linux", not(target_os = "android")))]
+pub use linux_main::run_linux;
 mod mdns;
 mod net_services;
 mod photos;
