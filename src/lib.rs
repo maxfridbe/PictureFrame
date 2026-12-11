@@ -5,7 +5,9 @@
 
 mod calendar_ui;
 mod config;
+mod frame_loop;
 mod frame_state;
+mod gfx;
 mod icons;
 mod mdns;
 mod net_services;
@@ -217,9 +219,6 @@ pub fn android_main(app: AndroidApp) {
     let config_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/sdcard/Pictures"));
-    let mut cfg = FrameConfig::load(&config_dir);
-    let mut draft_cfg = cfg.clone();
-
     // SAFETY: `libEGL.so` is a standard Android system library loaded dynamically.
     let egl = match unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() } {
         Ok(e) => Arc::new(e),
@@ -270,14 +269,8 @@ pub fn android_main(app: AndroidApp) {
 
     let mut st = frame_state::FrameState::new(&config_dir);
 
+    let mut gfx = gfx::Gfx::new();
     let mut surface: Option<egl::Surface> = None;
-    let mut gl: Option<Arc<glow::Context>> = None;
-    let mut slide_renderer: Option<SlideRenderer> = None;
-    let mut egui_painter: Option<egui_glow::Painter> = None;
-    let mut clock_painter: Option<egui_glow::Painter> = None;
-
-    let mut width: i32 = 1920;
-    let mut height: i32 = 1080;
 
     // Kept across iterations so the post-loop cleanup below can destroy GPU
     // textures even when the loop ends via break (UiAction::Quit).
@@ -286,49 +279,13 @@ pub fn android_main(app: AndroidApp) {
     let mut exit_curr: Option<Slide> = None;
     let mut exit_next: Option<Slide> = None;
 
-    // Rebind the shared frame state into locals for the whole loop; GL/EGL
-    // objects (surface, gl, painters) stay platform-side and are used directly.
-    let frame_state::FrameState {
-        mut cfg,
-        mut draft_cfg,
-        egui_ctx,
-        clock_ctx,
-        mut queue,
-        mut widget_state,
-        net_services,
-        mdns,
-        web_server,
-        quickshare,
-        mut radio,
-        mut alarm_ringer,
-        mut prev_slide,
-        mut current,
-        mut next_slide,
-        mut outgoing,
-        mut pending_prev,
-        mut pending_curr,
-        mut pending_next,
-        mut fade_elapsed,
-        mut swipe_anim,
-        mut need_curr_reload,
-        mut paused,
-        mut last_error,
-        mut overlay_mode,
-        mut hold,
-        mut ui_state,
-        zip_result_slot,
-        mut hud_toast,
-        mut raw_input,
-        mut prev_pinch_dist,
-        start_time,
-        mut should_quit,
-        mut last_tick,
-    } = st;
-
-    while !should_quit {
+    // Region C/D logic lives in FrameState::draw_frame / after_frame
+    // (src/frame_loop.rs); the loop below only does Android window/poll
+    // handling (A), touch drain (B), the EGL swap, and cleanup.
+    while !st.should_quit {
         let now = Instant::now();
-        let dt = (now - last_tick).as_secs_f32().min(0.1);
-        last_tick = now;
+        let dt = (now - st.last_tick).as_secs_f32().min(0.1);
+        st.last_tick = now;
 
         let poll_timeout = if surface.is_some() {
             Some(Duration::ZERO)
@@ -340,9 +297,9 @@ pub fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::InitWindow { .. } | MainEvent::Resume { .. }) => {
                 set_launcher_overlay_visible(false);
                 if let Some(native_win) = app.native_window() {
-                    width = native_win.width();
-                    height = native_win.height();
-                    alog(&format!("Window ready: {width}x{height}"));
+                    gfx.width = native_win.width();
+                    gfx.height = native_win.height();
+                    alog(&format!("Window ready: {}x{}", gfx.width, gfx.height));
 
                     if surface.is_none() {
                         let win_ptr = native_win.ptr().as_ptr().cast::<c_void>();
@@ -357,7 +314,7 @@ pub fn android_main(app: AndroidApp) {
                                 {
                                     let _ = egl.swap_interval(display, 1);
                                     surface = Some(s);
-                                    if gl.is_none() {
+                                    if gfx.gl.is_none() {
                                         let egl_clone = Arc::clone(&egl);
                                         // SAFETY: EGL context is current on this thread.
                                         let glow_ctx = Arc::new(unsafe {
@@ -377,7 +334,7 @@ pub fn android_main(app: AndroidApp) {
                                             })
                                         });
                                         match SlideRenderer::new(Arc::clone(&glow_ctx)) {
-                                            Ok(r) => slide_renderer = Some(r),
+                                            Ok(r) => gfx.slide_renderer = Some(r),
                                             Err(e) => alog(&format!("SlideRenderer error: {e:#}")),
                                         }
                                         match egui_glow::Painter::new(
@@ -386,7 +343,7 @@ pub fn android_main(app: AndroidApp) {
                                             Some(egui_glow::ShaderVersion::Es100),
                                             false,
                                         ) {
-                                            Ok(p) => egui_painter = Some(p),
+                                            Ok(p) => gfx.egui_painter = Some(p),
                                             Err(e) => alog(&format!("egui_glow error: {e:?}")),
                                         }
                                         match egui_glow::Painter::new(
@@ -395,12 +352,12 @@ pub fn android_main(app: AndroidApp) {
                                             Some(egui_glow::ShaderVersion::Es100),
                                             false,
                                         ) {
-                                            Ok(p) => clock_painter = Some(p),
+                                            Ok(p) => gfx.clock_painter = Some(p),
                                             Err(e) => {
                                                 alog(&format!("egui_glow(clock) error: {e:?}"))
                                             }
                                         }
-                                        gl = Some(glow_ctx);
+                                        gfx.gl = Some(glow_ctx);
                                     }
                                 }
                             }
@@ -418,21 +375,22 @@ pub fn android_main(app: AndroidApp) {
             }
             PollEvent::Main(MainEvent::WindowResized { .. }) => {
                 if let Some(native_win) = app.native_window() {
-                    width = native_win.width();
-                    height = native_win.height();
+                    gfx.width = native_win.width();
+                    gfx.height = native_win.height();
                 }
             }
             PollEvent::Main(MainEvent::Destroy) => {
-                should_quit = true;
+                st.should_quit = true;
             }
             _ => {}
         });
 
-        let pending_pair = web_server.pending_pair();
-        let pending_quickshare = quickshare.pending();
-        let quickshare_converting = quickshare.converting();
-        let modal_open =
-            widget_state.is_modal_open(pending_pair.is_some(), pending_quickshare.is_some());
+        let pending_pair = st.web_server.pending_pair();
+        let pending_quickshare = st.quickshare.pending();
+        let quickshare_converting = st.quickshare.converting();
+        let modal_open = st
+            .widget_state
+            .is_modal_open(pending_pair.is_some(), pending_quickshare.is_some());
 
         // Drain Android touch events and route to gesture detector, widget proximity, and egui.
         let mut pending_gesture: Option<GestureEvent> = None;
@@ -445,16 +403,16 @@ pub fn android_main(app: AndroidApp) {
                     let y = ptr.y();
                     let pos = egui::pos2(x, y);
 
-                    if overlay_mode == OverlayMode::Hidden && !modal_open {
+                    if st.overlay_mode == OverlayMode::Hidden && !modal_open {
                         match action {
                             MotionAction::Down => {
-                                widget_state.on_touch_down(x, y);
-                                if !widget_state.is_holding_or_dragging() {
-                                    hold.on_down(x, y);
+                                st.widget_state.on_touch_down(x, y);
+                                if !st.widget_state.is_holding_or_dragging() {
+                                    st.hold.on_down(x, y);
                                 }
-                                if cfg.display_mode == DisplayMode::Widgets {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                if st.cfg.display_mode == DisplayMode::Widgets {
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: true,
@@ -463,29 +421,29 @@ pub fn android_main(app: AndroidApp) {
                                 }
                             }
                             MotionAction::Move => {
-                                widget_state.on_touch_move(x, y);
-                                if !widget_state.is_holding_or_dragging() {
-                                    hold.on_move(x, y);
+                                st.widget_state.on_touch_move(x, y);
+                                if !st.widget_state.is_holding_or_dragging() {
+                                    st.hold.on_move(x, y);
                                 } else {
-                                    hold.cancel();
+                                    st.hold.cancel();
                                 }
-                                if cfg.display_mode == DisplayMode::Widgets {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
+                                if st.cfg.display_mode == DisplayMode::Widgets {
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
                                 }
                             }
                             MotionAction::Up => {
-                                let was_widget_drag = widget_state.is_holding_or_dragging();
-                                widget_state.on_touch_up();
+                                let was_widget_drag = st.widget_state.is_holding_or_dragging();
+                                st.widget_state.on_touch_up();
                                 if !was_widget_drag {
-                                    if let Some(gev) = hold.on_up(x, y, width.max(1) as f32) {
+                                    if let Some(gev) = st.hold.on_up(x, y, gfx.width.max(1) as f32) {
                                         pending_gesture = Some(gev);
                                     }
                                 } else {
-                                    hold.cancel();
+                                    st.hold.cancel();
                                 }
-                                if cfg.display_mode == DisplayMode::Widgets {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                if st.cfg.display_mode == DisplayMode::Widgets {
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: false,
@@ -494,10 +452,10 @@ pub fn android_main(app: AndroidApp) {
                                 }
                             }
                             MotionAction::Cancel => {
-                                widget_state.on_touch_up();
-                                hold.cancel();
-                                if cfg.display_mode == DisplayMode::Widgets {
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                st.widget_state.on_touch_up();
+                                st.hold.cancel();
+                                if st.cfg.display_mode == DisplayMode::Widgets {
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: false,
@@ -508,9 +466,9 @@ pub fn android_main(app: AndroidApp) {
                             _ => {}
                         }
                     } else {
-                        hold.cancel();
+                        st.hold.cancel();
                         // 2-finger pinch-to-zoom for the fullscreen GOES East satellite inspector.
-                        let pinch_active = widget_state.is_goes_inspector_open()
+                        let pinch_active = st.widget_state.is_goes_inspector_open()
                             && me.pointer_count() >= 2;
                         if pinch_active {
                             let p0 = me.pointer_at_index(0);
@@ -518,9 +476,9 @@ pub fn android_main(app: AndroidApp) {
                             let dist = ((p1.x() - p0.x()).hypot(p1.y() - p0.y())).max(1.0);
                             match action {
                                 MotionAction::PointerDown => {
-                                    prev_pinch_dist = Some(dist);
+                                    st.prev_pinch_dist = Some(dist);
                                     // End any single-finger drag in egui so pan doesn't jump.
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: false,
@@ -528,29 +486,29 @@ pub fn android_main(app: AndroidApp) {
                                     });
                                 }
                                 MotionAction::Move => {
-                                    if let Some(prev) = prev_pinch_dist {
+                                    if let Some(prev) = st.prev_pinch_dist {
                                         if prev > 10.0 {
                                             let factor = (dist / prev).clamp(0.85, 1.18);
-                                            widget_state.apply_goes_pinch(factor);
+                                            st.widget_state.apply_goes_pinch(factor);
                                         }
                                     }
-                                    prev_pinch_dist = Some(dist);
+                                    st.prev_pinch_dist = Some(dist);
                                 }
                                 MotionAction::PointerUp
                                 | MotionAction::Up
                                 | MotionAction::Cancel => {
-                                    prev_pinch_dist = None;
+                                    st.prev_pinch_dist = None;
                                 }
                                 _ => {}
                             }
                         } else {
                             if me.pointer_count() < 2 {
-                                prev_pinch_dist = None;
+                                st.prev_pinch_dist = None;
                             }
                             match action {
                                 MotionAction::Down => {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: true,
@@ -558,11 +516,11 @@ pub fn android_main(app: AndroidApp) {
                                     });
                                 }
                                 MotionAction::Move => {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
                                 }
                                 MotionAction::Up | MotionAction::Cancel => {
-                                    raw_input.events.push(egui::Event::PointerMoved(pos));
-                                    raw_input.events.push(egui::Event::PointerButton {
+                                    st.raw_input.events.push(egui::Event::PointerMoved(pos));
+                                    st.raw_input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: false,
@@ -580,98 +538,98 @@ pub fn android_main(app: AndroidApp) {
             }) {}
         }
 
-        if overlay_mode == OverlayMode::Hidden
+        if st.overlay_mode == OverlayMode::Hidden
             && !modal_open
-            && !widget_state.is_holding_or_dragging()
-            && hold.poll_triggered()
+            && !st.widget_state.is_holding_or_dragging()
+            && st.hold.poll_triggered()
         {
-            overlay_mode = OverlayMode::Menu;
-            hold.cancel();
+            st.overlay_mode = OverlayMode::Menu;
+            st.hold.cancel();
         }
 
         // Poll events from the embedded LAN Web Portal (photo uploads, events, authorized users).
-        while let Some(ev) = web_server.try_recv() {
+        while let Some(ev) = st.web_server.try_recv() {
             match ev {
                 webserver::WebEvent::ShowPhoto(path) => {
                     alog(&format!("Web upload -> showing immediately: {}", path.display()));
-                    queue.insert_and_select(path);
-                    pending_curr = None;
-                    pending_next = None;
-                    pending_prev = None;
+                    st.queue.insert_and_select(path);
+                    st.pending_curr = None;
+                    st.pending_next = None;
+                    st.pending_prev = None;
                     if surface.is_some() {
-                        if let Some(g) = gl.as_ref() {
-                            if let Some(s) = next_slide.take() {
+                        if let Some(g) = gfx.gl.as_ref() {
+                            if let Some(s) = st.next_slide.take() {
                                 s.destroy(g);
                             }
-                            if let Some(s) = prev_slide.take() {
+                            if let Some(s) = st.prev_slide.take() {
                                 s.destroy(g);
                             }
                         }
                     }
-                    need_curr_reload = true;
+                    st.need_curr_reload = true;
                 }
                 webserver::WebEvent::UpdateEvents(items) => {
                     alog(&format!("Web portal updated calendar events ({} items)", items.len()));
-                    widget_state.set_upcoming_events(items);
+                    st.widget_state.set_upcoming_events(items);
                 }
                 webserver::WebEvent::UsersChanged(users) => {
                     alog(&format!("Web portal authorized users updated ({})", users.len()));
-                    cfg.authorized_users = users.clone();
-                    draft_cfg.authorized_users = users;
-                    cfg.save(&config_dir);
+                    st.cfg.authorized_users = users.clone();
+                    st.draft_cfg.authorized_users = users;
+                    st.cfg.save(&config_dir);
                 }
             }
         }
 
         // Poll events from the embedded Android Quick Share receiver.
-        while let Some(ev) = quickshare.try_recv() {
+        while let Some(ev) = st.quickshare.try_recv() {
             match ev {
                 quickshare::QuickShareEvent::PhotoReceived(path) => {
                     alog(&format!(
                         "Quick Share -> showing immediately: {}",
                         path.display()
                     ));
-                    queue.insert_and_select(path);
-                    pending_curr = None;
-                    pending_next = None;
-                    pending_prev = None;
+                    st.queue.insert_and_select(path);
+                    st.pending_curr = None;
+                    st.pending_next = None;
+                    st.pending_prev = None;
                     if surface.is_some() {
-                        if let Some(g) = gl.as_ref() {
-                            if let Some(s) = outgoing.take() {
+                        if let Some(g) = gfx.gl.as_ref() {
+                            if let Some(s) = st.outgoing.take() {
                                 s.destroy(g);
                             }
-                            if let Some(s) = next_slide.take() {
+                            if let Some(s) = st.next_slide.take() {
                                 s.destroy(g);
                             }
-                            if let Some(s) = prev_slide.take() {
+                            if let Some(s) = st.prev_slide.take() {
                                 s.destroy(g);
                             }
                         }
                     }
-                    if let Some(s) = current.as_mut() {
+                    if let Some(s) = st.current.as_mut() {
                         s.elapsed = 0.0;
                     }
-                    swipe_anim = None;
-                    fade_elapsed = 0.0;
-                    need_curr_reload = true;
-                    hud_toast = Some(("Quick Share Received".to_owned(), Instant::now()));
+                    st.swipe_anim = None;
+                    st.fade_elapsed = 0.0;
+                    st.need_curr_reload = true;
+                    st.hud_toast = Some(("Quick Share Received".to_owned(), Instant::now()));
                 }
                 quickshare::QuickShareEvent::CalendarUpdated { added, events } => {
                     alog(&format!("Quick Share imported {added} calendar event(s)"));
                     let first_ev = events.first().cloned();
-                    widget_state.set_upcoming_events(events);
+                    st.widget_state.set_upcoming_events(events);
                     if added > 0 {
                         if let Some(ev) = first_ev {
-                            let snap = net_services.snapshot();
-                            widget_state.open_calendar_to_event(
+                            let snap = st.net_services.snapshot();
+                            st.widget_state.open_calendar_to_event(
                                 &ev.when,
                                 Some(ev.title),
-                                cfg.tz_offset_hours,
+                                st.cfg.tz_offset_hours,
                                 &snap,
                             );
                         }
                     }
-                    hud_toast = Some((
+                    st.hud_toast = Some((
                         format!("Calendar +{added} event(s)"),
                         Instant::now(),
                     ));
@@ -680,37 +638,37 @@ pub fn android_main(app: AndroidApp) {
         }
 
         // Poll completed async ZIP lookup result.
-        if let Ok(mut slot) = zip_result_slot.lock() {
+        if let Ok(mut slot) = st.zip_result_slot.lock() {
             if let Some(z) = slot.take() {
-                ui_state.zip_status = z.label.clone();
+                st.ui_state.zip_status = z.label.clone();
                 if z.ok {
-                    cfg.weather_lat = z.lat;
-                    cfg.weather_lon = z.lon;
-                    cfg.tz_offset_hours = z.tz_offset;
-                    draft_cfg.weather_lat = z.lat;
-                    draft_cfg.weather_lon = z.lon;
-                    draft_cfg.tz_offset_hours = z.tz_offset;
-                    cfg.save(&config_dir);
+                    st.cfg.weather_lat = z.lat;
+                    st.cfg.weather_lon = z.lon;
+                    st.cfg.tz_offset_hours = z.tz_offset;
+                    st.draft_cfg.weather_lat = z.lat;
+                    st.draft_cfg.weather_lon = z.lon;
+                    st.draft_cfg.tz_offset_hours = z.tz_offset;
+                    st.cfg.save(&config_dir);
                 }
             }
         }
 
         // Collect completed background decodes into their respective slots.
-        if let Some((slot, decoded_res)) = queue.try_recv() {
+        if let Some((slot, decoded_res)) = st.queue.try_recv() {
             match decoded_res {
                 Ok(decoded) => {
-                    last_error = None;
+                    st.last_error = None;
                     match slot {
-                        DecodeSlot::Current => pending_curr = Some(decoded),
-                        DecodeSlot::Next => pending_next = Some(decoded),
-                        DecodeSlot::Prev => pending_prev = Some(decoded),
+                        DecodeSlot::Current => st.pending_curr = Some(decoded),
+                        DecodeSlot::Next => st.pending_next = Some(decoded),
+                        DecodeSlot::Prev => st.pending_prev = Some(decoded),
                     }
                 }
                 Err(err) => {
                     alog(&format!("Decode error ({slot:?}, skipping): {err}"));
-                    last_error = Some(err);
-                    if slot == DecodeSlot::Current && queue.len() > 1 {
-                        queue.advance_index();
+                    st.last_error = Some(err);
+                    if slot == DecodeSlot::Current && st.queue.len() > 1 {
+                        st.queue.advance_index();
                     }
                 }
             }
@@ -718,32 +676,32 @@ pub fn android_main(app: AndroidApp) {
 
         // Upload any pending decoded photos to GL textures ONLY while EGL surface is bound.
         if surface.is_some() {
-            if let Some(g) = gl.as_ref() {
-                if let Some(decoded) = pending_curr.take() {
-                    match Slide::from_decoded(g, decoded, cfg.motion) {
+            if let Some(g) = gfx.gl.as_ref() {
+                if let Some(decoded) = st.pending_curr.take() {
+                    match Slide::from_decoded(g, decoded, st.cfg.motion) {
                         Ok(s) => {
-                            if let Some(old) = current.replace(s) {
+                            if let Some(old) = st.current.replace(s) {
                                 old.destroy(g);
                             }
-                            need_curr_reload = false;
+                            st.need_curr_reload = false;
                         }
                         Err(e) => alog(&format!("Texture upload (curr) error: {e:#}")),
                     }
                 }
-                if let Some(decoded) = pending_next.take() {
-                    match Slide::from_decoded(g, decoded, cfg.motion) {
+                if let Some(decoded) = st.pending_next.take() {
+                    match Slide::from_decoded(g, decoded, st.cfg.motion) {
                         Ok(s) => {
-                            if let Some(old) = next_slide.replace(s) {
+                            if let Some(old) = st.next_slide.replace(s) {
                                 old.destroy(g);
                             }
                         }
                         Err(e) => alog(&format!("Texture upload (next) error: {e:#}")),
                     }
                 }
-                if let Some(decoded) = pending_prev.take() {
-                    match Slide::from_decoded(g, decoded, cfg.motion) {
+                if let Some(decoded) = st.pending_prev.take() {
+                    match Slide::from_decoded(g, decoded, st.cfg.motion) {
                         Ok(s) => {
-                            if let Some(old) = prev_slide.replace(s) {
+                            if let Some(old) = st.prev_slide.replace(s) {
                                 old.destroy(g);
                             }
                         }
@@ -753,726 +711,148 @@ pub fn android_main(app: AndroidApp) {
             }
         }
 
-        // Keep prev, current, and next slots continuously pre-decoded in the background.
-        if !queue.is_decoding() && !queue.is_empty() {
-            if (current.is_none() || need_curr_reload) && pending_curr.is_none() {
-                queue.request_slot(DecodeSlot::Current);
-            } else if queue.len() > 1 && next_slide.is_none() && pending_next.is_none() {
-                queue.request_slot(DecodeSlot::Next);
-            } else if queue.len() > 1 && prev_slide.is_none() && pending_prev.is_none() {
-                queue.request_slot(DecodeSlot::Prev);
+        // Keep prev, st.current, and next slots continuously pre-decoded in the background.
+        if !st.queue.is_decoding() && !st.queue.is_empty() {
+            if (st.current.is_none() || st.need_curr_reload) && st.pending_curr.is_none() {
+                st.queue.request_slot(DecodeSlot::Current);
+            } else if st.queue.len() > 1 && st.next_slide.is_none() && st.pending_next.is_none() {
+                st.queue.request_slot(DecodeSlot::Next);
+            } else if st.queue.len() > 1 && st.prev_slide.is_none() && st.pending_prev.is_none() {
+                st.queue.request_slot(DecodeSlot::Prev);
             }
         }
 
-        // Advance active card-swipe animation (always animates, even while paused or in menu).
-        let live_drag = hold.live_drag_dx();
+        // Advance active card-swipe animation (always animates, even while st.paused or in menu).
+        let live_drag = st.hold.live_drag_dx();
         if live_drag.is_some() {
-            swipe_anim = None;
-            if let (Some(old), Some(g)) = (outgoing.take(), gl.as_ref()) {
+            st.swipe_anim = None;
+            if let (Some(old), Some(g)) = (st.outgoing.take(), gfx.gl.as_ref()) {
                 if surface.is_some() {
                     old.destroy(g);
                 }
             }
-        } else if let Some(mut anim) = swipe_anim {
+        } else if let Some(mut anim) = st.swipe_anim {
             anim.elapsed += dt;
             if anim.is_done() {
-                swipe_anim = None;
+                st.swipe_anim = None;
                 if surface.is_some() {
-                    if let Some(g) = gl.as_ref() {
+                    if let Some(g) = gfx.gl.as_ref() {
                         match anim.commit {
                             SwipeCommit::Next => {
-                                if let Some(old_out) = outgoing.take() {
+                                if let Some(old_out) = st.outgoing.take() {
                                     old_out.destroy(g);
                                 }
-                                if let Some(old_prev) = prev_slide.take() {
+                                if let Some(old_prev) = st.prev_slide.take() {
                                     old_prev.destroy(g);
                                 }
-                                if let Some(mut curr) = current.take() {
+                                if let Some(mut curr) = st.current.take() {
                                     curr.elapsed = 0.0;
-                                    prev_slide = Some(curr);
+                                    st.prev_slide = Some(curr);
                                 }
-                                current = next_slide.take();
-                                if let Some(s) = current.as_mut() {
+                                st.current = st.next_slide.take();
+                                if let Some(s) = st.current.as_mut() {
                                     s.elapsed = 0.0;
                                 }
-                                pending_next = None;
-                                queue.advance_index();
+                                st.pending_next = None;
+                                st.queue.advance_index();
                             }
                             SwipeCommit::Prev => {
-                                if let Some(old_out) = outgoing.take() {
+                                if let Some(old_out) = st.outgoing.take() {
                                     old_out.destroy(g);
                                 }
-                                if let Some(old_next) = next_slide.take() {
+                                if let Some(old_next) = st.next_slide.take() {
                                     old_next.destroy(g);
                                 }
-                                if let Some(mut curr) = current.take() {
+                                if let Some(mut curr) = st.current.take() {
                                     curr.elapsed = 0.0;
-                                    next_slide = Some(curr);
+                                    st.next_slide = Some(curr);
                                 }
-                                current = prev_slide.take();
-                                if let Some(s) = current.as_mut() {
+                                st.current = st.prev_slide.take();
+                                if let Some(s) = st.current.as_mut() {
                                     s.elapsed = 0.0;
                                 }
-                                pending_prev = None;
-                                queue.retreat_index();
+                                st.pending_prev = None;
+                                st.queue.retreat_index();
                             }
                             SwipeCommit::None => {}
                         }
                     }
                 }
             } else {
-                swipe_anim = Some(anim);
+                st.swipe_anim = Some(anim);
             }
         }
 
-        let carousel_offset: Option<f32> = live_drag.or_else(|| swipe_anim.map(|a| a.current_offset()));
+        let carousel_offset: Option<f32> = live_drag.or_else(|| st.swipe_anim.map(|a| a.current_offset()));
 
-        // Advance Ken Burns + auto-slideshow timers when not paused and not swiping.
-        let effective_paused = paused
-            || overlay_mode != OverlayMode::Hidden
+        // Advance Ken Burns + auto-slideshow timers when not st.paused and not swiping.
+        let effective_paused = st.paused
+            || st.overlay_mode != OverlayMode::Hidden
             || surface.is_none()
             || carousel_offset.is_some();
         if !effective_paused {
-            if let Some(slide) = current.as_mut() {
+            if let Some(slide) = st.current.as_mut() {
                 slide.elapsed += dt;
             }
-            if let Some(prev) = outgoing.as_mut() {
+            if let Some(prev) = st.outgoing.as_mut() {
                 prev.elapsed += dt;
-                fade_elapsed += dt;
-                if fade_elapsed >= cfg.transition_secs {
-                    if let (Some(old), Some(g)) = (outgoing.take(), gl.as_ref()) {
+                st.fade_elapsed += dt;
+                if st.fade_elapsed >= st.cfg.transition_secs {
+                    if let (Some(old), Some(g)) = (st.outgoing.take(), gfx.gl.as_ref()) {
                         old.destroy(g);
                     }
                 }
             }
             // Auto-advance via smooth move-fade when slide duration elapses.
-            if outgoing.is_none()
-                && next_slide.is_some()
-                && current
+            if st.outgoing.is_none()
+                && st.next_slide.is_some()
+                && st.current
                     .as_ref()
-                    .is_some_and(|s| s.elapsed >= cfg.slide_secs)
+                    .is_some_and(|s| s.elapsed >= st.cfg.slide_secs)
             {
-                if let Some(g) = gl.as_ref() {
-                    if let Some(old_prev) = prev_slide.take() {
+                if let Some(g) = gfx.gl.as_ref() {
+                    if let Some(old_prev) = st.prev_slide.take() {
                         old_prev.destroy(g);
                     }
-                    outgoing = current.take();
-                    current = next_slide.take();
-                    if let Some(s) = current.as_mut() {
+                    st.outgoing = st.current.take();
+                    st.current = st.next_slide.take();
+                    if let Some(s) = st.current.as_mut() {
                         s.elapsed = 0.0;
                     }
-                    fade_elapsed = 0.0;
-                    pending_next = None;
-                    pending_prev = None;
-                    queue.advance_index();
+                    st.fade_elapsed = 0.0;
+                    st.pending_next = None;
+                    st.pending_prev = None;
+                    st.queue.advance_index();
                 }
             }
         }
 
-        // Render frame if EGL surface is active.
-        if let (Some(surf), Some(renderer), Some(painter)) =
-            (surface, slide_renderer.as_ref(), egui_painter.as_mut())
-        {
-            if let Some(offset_px) = carousel_offset {
-                renderer.draw_carousel(
-                    width,
-                    height,
-                    prev_slide.as_ref(),
-                    current.as_ref(),
-                    next_slide.as_ref(),
-                    offset_px,
-                    cfg.slide_secs + cfg.transition_secs,
-                    cfg.fit_mode,
-                );
-            } else {
-                let fade_alpha = if outgoing.is_some() {
-                    (fade_elapsed / cfg.transition_secs.max(0.1)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                renderer.draw(
-                    width,
-                    height,
-                    outgoing.as_ref(),
-                    current.as_ref(),
-                    fade_alpha,
-                    cfg.slide_secs + cfg.transition_secs,
-                    cfg.fit_mode,
-                );
-            }
+        // Render frame if EGL surface is active (region C in frame_loop.rs).
+        if surface.is_some() && gfx.slide_renderer.is_some() && gfx.egui_painter.is_some() {
+            let net_snap = st.net_services.snapshot();
+            let inputs = frame_loop::FrameInputs {
+                pending_gesture: pending_gesture.take(),
+                modal_open,
+                pending_pair: pending_pair.clone(),
+                pending_quickshare: pending_quickshare.clone(),
+                quickshare_converting: quickshare_converting.clone(),
+                dt,
+            };
+            let ui_action =
+                st.draw_frame(&mut gfx, &config_dir, &net_snap, &inputs, carousel_offset);
 
-            let net_snap = net_services.snapshot();
-
-            // Composite the 1.5x background-inverting clock over the photo when Invert style is selected.
-            let show_clock = overlay_mode == OverlayMode::Hidden
-                && !modal_open
-                && (cfg.display_mode == DisplayMode::PhotoAndTime
-                    || (cfg.display_mode == DisplayMode::Widgets && cfg.widgets.clock));
-            let default_clock_y =
-                if cfg.display_mode == DisplayMode::Widgets && cfg.widgets.top_bar {
-                    108.0
-                } else {
-                    32.0
-                };
-            let (clock_x, clock_y) = cfg
-                .widget_positions
-                .get("clock")
-                .map(|p| (p[0], p[1]))
-                .unwrap_or((LEFT_MARGIN, default_clock_y));
-            if show_clock && cfg.clock_style == ClockStyle::Invert {
-                if let Some(cp) = clock_painter.as_mut() {
-                    let clock_input = egui::RawInput {
-                        time: Some(start_time.elapsed().as_secs_f64()),
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::pos2(0.0, 0.0),
-                            egui::vec2(CLOCK_FBO_W as f32, CLOCK_FBO_H as f32),
-                        )),
-                        ..Default::default()
-                    };
-                    let clock_out = clock_ctx.run(clock_input, |ctx| {
-                        draw_inverted_clock(ctx, cfg.tz_offset_hours, cfg.clock_24h, &net_snap);
-                    });
-                    let clock_prims = clock_ctx.tessellate(clock_out.shapes, 1.0);
-                    for (id, delta) in &clock_out.textures_delta.set {
-                        cp.set_texture(*id, delta);
-                    }
-                    renderer.begin_clock_fbo();
-                    cp.paint_primitives([CLOCK_FBO_W, CLOCK_FBO_H], 1.0, &clock_prims);
-                    renderer.composite_clock_inverted(width, height, clock_x, clock_y);
-                    for id in &clock_out.textures_delta.free {
-                        cp.free_texture(*id);
-                    }
-                }
-            }
-
-            // Expire 1-second translucent HUD toast (Pause/Play feedback).
-            if hud_toast
-                .as_ref()
-                .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(1))
-            {
-                hud_toast = None;
-            }
-
-            // Render standard egui overlay (widgets, single-line pause HUD, quick menu, settings).
-            let need_ui = cfg.display_mode == DisplayMode::Widgets
-                || cfg.display_mode == DisplayMode::PhotoAndTime
-                || modal_open
-                || quickshare_converting.is_some()
-                || hud_toast.is_some()
-                || overlay_mode != OverlayMode::Hidden
-                || hold.progress() > 0.0
-                || queue.is_empty();
-            let mut ui_action = UiAction::None;
-            let mut widget_action = WidgetAction::None;
-            let mut pointer_over_widget = false;
-
-            if need_ui {
-                raw_input.time = Some(start_time.elapsed().as_secs_f64());
-                raw_input.screen_rect = Some(egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(width as f32, height as f32),
-                ));
-                let curr_name = current
-                    .as_ref()
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("Loading...");
-                let curr_date = current.as_ref().and_then(|s| s.taken_date);
-                let curr_camera = current.as_ref().and_then(|s| s.camera_model.as_deref());
-                let radio_snap = radio.status();
-                let weather_loc = net_snap
-                    .weather
-                    .as_ref()
-                    .map(|w| w.location_name.as_str())
-                    .unwrap_or("");
-                let local_ip_str = mdns::local_ipv4()
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_else(|| "Not connected".to_owned());
-                let status = StatusSnapshot {
-                    current_name: curr_name,
-                    photo_count: queue.len(),
-                    paused,
-                    weather_location: weather_loc,
-                    local_ip: &local_ip_str,
-                    last_error: last_error.as_deref(),
-                };
-                let web_url_opt = if cfg.web_server_enabled {
-                    mdns::local_ipv4().map(|ip| format!("http://{ip}:{}", cfg.web_port))
-                } else {
-                    None
-                };
-                let full_output = egui_ctx.run(raw_input.take(), |ctx| {
-                    if show_clock && cfg.clock_style != ClockStyle::Invert {
-                        draw_styled_clock(
-                            ctx,
-                            egui::pos2(clock_x, clock_y),
-                            cfg.tz_offset_hours,
-                            cfg.clock_24h,
-                            cfg.clock_shadow,
-                            cfg.clock_style,
-                            &net_snap,
-                        );
-                    }
-                    if overlay_mode == OverlayMode::Hidden
-                        && (cfg.display_mode == DisplayMode::Widgets
-                            || cfg.display_mode == DisplayMode::PhotoAndTime
-                            || pending_pair.is_some()
-                            || pending_quickshare.is_some()
-                            || quickshare_converting.is_some())
-                    {
-                        widget_action = widget_state.draw(
-                            ctx,
-                            dt,
-                            cfg.display_mode,
-                            &cfg.widgets,
-                            cfg.tz_offset_hours,
-                            &net_snap,
-                            &radio_snap,
-                            curr_name,
-                            curr_date,
-                            curr_camera,
-                            queue.len(),
-                            paused,
-                            &cfg.tv_ip,
-                            &mut cfg.widget_positions,
-                            web_url_opt.as_deref(),
-                            pending_pair.as_ref(),
-                            pending_quickshare.as_ref(),
-                            quickshare_converting.as_ref(),
-                        );
-                    }
-                    if overlay_mode == OverlayMode::Hidden {
-                        if let Some((ref label, started)) = hud_toast {
-                            let frac = 1.0 - (started.elapsed().as_secs_f32()).clamp(0.0, 1.0);
-                            let bg_a = (155.0 * frac) as u8;
-                            let fg_a = (245.0 * frac) as u8;
-                            egui::Area::new(egui::Id::new("hud_toast"))
-                                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                                .constrain(false)
-                                .interactable(false)
-                                .show(ctx, |ui| {
-                                    egui::Frame::none()
-                                        .fill(egui::Color32::from_rgba_unmultiplied(
-                                            10, 15, 25, bg_a,
-                                        ))
-                                        .rounding(egui::Rounding::same(22.0))
-                                        .inner_margin(egui::Margin::symmetric(36.0, 20.0))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label)
-                                                        .size(42.0)
-                                                        .strong()
-                                                        .color(
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, fg_a,
-                                                            ),
-                                                        ),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        });
-                                });
-                        }
-                    }
-                    ui_action = draw_overlay(
-                        ctx,
-                        &mut overlay_mode,
-                        &mut draft_cfg,
-                        &cfg,
-                        &mut ui_state,
-                        &hold,
-                        &status,
-                    );
-                    pointer_over_widget = ctx.is_pointer_over_area();
-                });
-                let primitives = egui_ctx.tessellate(full_output.shapes, 1.0);
-                for (id, delta) in &full_output.textures_delta.set {
-                    painter.set_texture(*id, delta);
-                }
-                painter.paint_primitives([width as u32, height as u32], 1.0, &primitives);
-                for id in &full_output.textures_delta.free {
-                    painter.free_texture(*id);
-                }
-            } else {
-                raw_input.events.clear();
-            }
-
-            let _ = egl.swap_buffers(display, surf);
+            let _ = egl.swap_buffers(display, surface.unwrap());
 
             // Sync full-volume AAudio timer alarm ringer with timer alert state.
-            if widget_state.is_timer_alarming() {
-                alarm_ringer.start();
+            if st.widget_state.is_timer_alarming() {
+                st.alarm_ringer.start();
             } else {
-                alarm_ringer.stop();
+                st.alarm_ringer.stop();
             }
 
-            // Translate ambient widget clicks into standard UI actions.
-            if ui_action == UiAction::None {
-                match widget_action {
-                    WidgetAction::None => {}
-                    WidgetAction::OpenConfig => {
-                        draft_cfg = cfg.clone();
-                        overlay_mode = OverlayMode::Config;
-                    }
-                    WidgetAction::OpenMenu => {
-                        overlay_mode = OverlayMode::Menu;
-                    }
-                    WidgetAction::TogglePhotoOnly => {
-                        let next_mode = if cfg.display_mode == DisplayMode::PhotoOnly {
-                            DisplayMode::Widgets
-                        } else {
-                            DisplayMode::PhotoOnly
-                        };
-                        ui_action = UiAction::SetDisplayMode(next_mode);
-                    }
-                    WidgetAction::TogglePause => {
-                        ui_action = UiAction::TogglePause;
-                    }
-                    WidgetAction::PrevPhoto => {
-                        ui_action = UiAction::PrevPhoto;
-                    }
-                    WidgetAction::NextPhoto => {
-                        ui_action = UiAction::NextPhoto;
-                    }
-                    WidgetAction::RadioToggle => {
-                        radio.toggle();
-                    }
-                    WidgetAction::RadioPrev => {
-                        radio.prev_station();
-                    }
-                    WidgetAction::RadioNext => {
-                        radio.next_station();
-                    }
-                    WidgetAction::RadioVolUp => {
-                        radio.volume_up();
-                    }
-                    WidgetAction::RadioVolDown => {
-                        radio.volume_down();
-                    }
-                    WidgetAction::WidgetMoved => {
-                        cfg.save(&config_dir);
-                    }
-                    WidgetAction::DenyPair => {
-                        web_server.clear_pending_pair();
-                    }
-                    WidgetAction::AcceptQuickShare(ref id) => {
-                        quickshare.respond(id.clone(), true);
-                    }
-                    WidgetAction::RejectQuickShare(ref id) => {
-                        quickshare.respond(id.clone(), false);
-                    }
-                }
-            }
-
-            // Translate card-swipe and quick-tap gestures (no toast overlay on swipe).
-            let stride_px = width.max(1) as f32 + CARD_GAP_PX;
-            if ui_action == UiAction::None && widget_action == WidgetAction::None {
-                if let Some(gev) = pending_gesture {
-                    match gev {
-                        GestureEvent::SwipeLeft(dx) => {
-                            alog("Gesture: SwipeLeft -> Card Next");
-                            if next_slide.is_some() {
-                                swipe_anim = Some(SwipeAnim {
-                                    start_px: dx,
-                                    target_px: -stride_px,
-                                    elapsed: 0.0,
-                                    duration: SWIPE_ANIM_SECS,
-                                    commit: SwipeCommit::Next,
-                                });
-                            } else {
-                                ui_action = UiAction::NextPhoto;
-                            }
-                        }
-                        GestureEvent::SwipeRight(dx) => {
-                            alog("Gesture: SwipeRight -> Card Prev");
-                            if prev_slide.is_some() {
-                                swipe_anim = Some(SwipeAnim {
-                                    start_px: dx,
-                                    target_px: stride_px,
-                                    elapsed: 0.0,
-                                    duration: SWIPE_ANIM_SECS,
-                                    commit: SwipeCommit::Prev,
-                                });
-                            } else {
-                                ui_action = UiAction::PrevPhoto;
-                            }
-                        }
-                        GestureEvent::SwipeSpringBack(dx) => {
-                            swipe_anim = Some(SwipeAnim {
-                                start_px: dx,
-                                target_px: 0.0,
-                                elapsed: 0.0,
-                                duration: 0.18,
-                                commit: SwipeCommit::None,
-                            });
-                        }
-                        GestureEvent::Tap if !pointer_over_widget => {
-                            paused = !paused;
-                            let lbl = if paused {
-                                format!("{}  Paused", icons::PAUSE)
-                            } else {
-                                format!("{}  Playing", icons::PLAY)
-                            };
-                            hud_toast = Some((lbl, Instant::now()));
-                        }
-                        GestureEvent::Tap => {}
-                    }
-                }
-            }
-
-            // Handle any UI action requested during this frame.
-            match ui_action {
-                UiAction::None | UiAction::Resume => {}
-                UiAction::TogglePause => paused = !paused,
-                UiAction::SetDisplayMode(dm) => {
-                    cfg.display_mode = dm;
-                    cfg.save(&config_dir);
-                }
-                UiAction::SetBrightness(val) => {
-                    cfg.brightness = val;
-                    set_screen_brightness_async(val);
-                }
-                UiAction::LookupZip(zip) => {
-                    cfg.weather_zip = zip.clone();
-                    net_services.lookup_zip_async(zip, Arc::clone(&zip_result_slot));
-                }
-                UiAction::ApplyBootTheme(theme) => {
-                    cfg.boot_theme = theme;
-                    cfg.save(&config_dir);
-                    apply_boot_theme_async(theme);
-                    hud_toast = Some((
-                        format!("{}  Boot: {}", icons::THEME, theme.label()),
-                        Instant::now(),
-                    ));
-                }
-                UiAction::SetAdbDebug(enabled) => {
-                    cfg.adb_debug_enabled = enabled;
-                    cfg.save(&config_dir);
-                    mdns.set_enabled(enabled);
-                    set_adb_debug_async(enabled);
-                }
-                UiAction::SetWebServer(enabled, password) => {
-                    cfg.web_server_enabled = enabled;
-                    cfg.web_password = password;
-                    cfg.save(&config_dir);
-                    web_server.update(
-                        cfg.web_server_enabled,
-                        &cfg.photo_dir,
-                        &cfg.web_password,
-                        &cfg.authorized_users,
-                    );
-                }
-                UiAction::RevokeUser(tok) => {
-                    cfg.authorized_users.retain(|u| u.token != tok);
-                    draft_cfg.authorized_users = cfg.authorized_users.clone();
-                    cfg.save(&config_dir);
-                    web_server.update(
-                        cfg.web_server_enabled,
-                        &cfg.photo_dir,
-                        &cfg.web_password,
-                        &cfg.authorized_users,
-                    );
-                }
-                UiAction::SetQuickShare(enabled, auto_accept) => {
-                    cfg.quickshare_enabled = enabled;
-                    cfg.quickshare_auto_accept = auto_accept;
-                    cfg.save(&config_dir);
-                    mdns.set_slug(cfg.mdns_slug());
-                    quickshare.update(
-                        cfg.quickshare_enabled,
-                        cfg.quickshare_auto_accept,
-                        &cfg.quickshare_name,
-                        &cfg.photo_dir,
-                    );
-                }
-                UiAction::ResetWidgetLayout => {
-                    cfg.widget_positions.clear();
-                    draft_cfg.widget_positions.clear();
-                    cfg.save(&config_dir);
-                }
-                UiAction::HideCurrentPhoto => {
-                    if let Some(slide) = current.take() {
-                        let name = slide.name.clone();
-                        if let Some(g) = gl.as_ref() {
-                            slide.destroy(g);
-                        }
-                        if !cfg.hidden_photos.iter().any(|h| h == &name) {
-                            cfg.hidden_photos.push(name.clone());
-                            cfg.save(&config_dir);
-                        }
-                        queue.remove_by_name(&name);
-                        alog(&format!("Hidden photo from rotation: {name}"));
-                    }
-                    if let Some(g) = gl.as_ref() {
-                        if let Some(old) = outgoing.take() {
-                            old.destroy(g);
-                        }
-                        if let Some(old) = prev_slide.take() {
-                            old.destroy(g);
-                        }
-                    }
-                    current = next_slide.take();
-                    pending_curr = None;
-                    pending_next = None;
-                    pending_prev = None;
-                }
-                UiAction::DeleteCurrentPhoto => {
-                    if let Some(slide) = current.take() {
-                        let name = slide.name.clone();
-                        if let Some(g) = gl.as_ref() {
-                            slide.destroy(g);
-                        }
-                        let ok = queue.delete_by_name(&name);
-                        alog(&format!("Deleted photo from storage ({ok}): {name}"));
-                    }
-                    if let Some(g) = gl.as_ref() {
-                        if let Some(old) = outgoing.take() {
-                            old.destroy(g);
-                        }
-                        if let Some(old) = prev_slide.take() {
-                            old.destroy(g);
-                        }
-                    }
-                    current = next_slide.take();
-                    pending_curr = None;
-                    pending_next = None;
-                    pending_prev = None;
-                }
-                UiAction::RestoreHidden => {
-                    cfg.hidden_photos.clear();
-                    draft_cfg.hidden_photos.clear();
-                    cfg.save(&config_dir);
-                    if let Some(g) = gl.as_ref() {
-                        if let Some(s) = prev_slide.take() {
-                            s.destroy(g);
-                        }
-                        if let Some(s) = next_slide.take() {
-                            s.destroy(g);
-                        }
-                    }
-                    pending_next = None;
-                    pending_prev = None;
-                    queue.rescan(&cfg.photo_dir, cfg.order, &cfg.hidden_photos);
-                }
-                UiAction::NextPhoto => {
-                    alog("UiAction::NextPhoto");
-                    if next_slide.is_some() {
-                        swipe_anim = Some(SwipeAnim {
-                            start_px: 0.0,
-                            target_px: -stride_px,
-                            elapsed: 0.0,
-                            duration: SWIPE_ANIM_SECS,
-                            commit: SwipeCommit::Next,
-                        });
-                    } else if queue.len() > 1 {
-                        if let Some(g) = gl.as_ref() {
-                            if let Some(s) = outgoing.take() {
-                                s.destroy(g);
-                            }
-                            if let Some(s) = prev_slide.take() {
-                                s.destroy(g);
-                            }
-                        }
-                        pending_curr = None;
-                        pending_next = None;
-                        pending_prev = None;
-                        need_curr_reload = true;
-                        queue.advance_index();
-                    }
-                }
-                UiAction::PrevPhoto => {
-                    alog("UiAction::PrevPhoto");
-                    if prev_slide.is_some() {
-                        swipe_anim = Some(SwipeAnim {
-                            start_px: 0.0,
-                            target_px: stride_px,
-                            elapsed: 0.0,
-                            duration: SWIPE_ANIM_SECS,
-                            commit: SwipeCommit::Prev,
-                        });
-                    } else if queue.len() > 1 {
-                        if let Some(g) = gl.as_ref() {
-                            if let Some(s) = outgoing.take() {
-                                s.destroy(g);
-                            }
-                            if let Some(s) = next_slide.take() {
-                                s.destroy(g);
-                            }
-                        }
-                        pending_curr = None;
-                        pending_next = None;
-                        pending_prev = None;
-                        need_curr_reload = true;
-                        queue.retreat_index();
-                    }
-                }
-                UiAction::ApplyConfig(new_cfg) => {
-                    let need_rescan =
-                        new_cfg.photo_dir != cfg.photo_dir || new_cfg.order != cfg.order;
-                    net_services.set_coords(new_cfg.weather_lat, new_cfg.weather_lon);
-                    cfg = new_cfg;
-                    cfg.save(&config_dir);
-                    web_server.update(
-                        cfg.web_server_enabled,
-                        &cfg.photo_dir,
-                        &cfg.web_password,
-                        &cfg.authorized_users,
-                    );
-                    mdns.set_slug(cfg.mdns_slug());
-                    quickshare.update(
-                        cfg.quickshare_enabled,
-                        cfg.quickshare_auto_accept,
-                        &cfg.quickshare_name,
-                        &cfg.photo_dir,
-                    );
-                    if need_rescan {
-                        if let Some(g) = gl.as_ref() {
-                            if let Some(s) = prev_slide.take() {
-                                s.destroy(g);
-                            }
-                            if let Some(s) = current.take() {
-                                s.destroy(g);
-                            }
-                            if let Some(s) = next_slide.take() {
-                                s.destroy(g);
-                            }
-                            if let Some(s) = outgoing.take() {
-                                s.destroy(g);
-                            }
-                        }
-                        pending_prev = None;
-                        pending_curr = None;
-                        pending_next = None;
-                        widget_state.set_photo_dir(&cfg.photo_dir);
-                        queue.rescan(&cfg.photo_dir, cfg.order, &cfg.hidden_photos);
-                    }
-                }
-                UiAction::Rescan => {
-                    if let Some(g) = gl.as_ref() {
-                        if let Some(s) = prev_slide.take() {
-                            s.destroy(g);
-                        }
-                        if let Some(s) = current.take() {
-                            s.destroy(g);
-                        }
-                        if let Some(s) = next_slide.take() {
-                            s.destroy(g);
-                        }
-                        if let Some(s) = outgoing.take() {
-                            s.destroy(g);
-                        }
-                    }
-                    pending_prev = None;
-                    pending_curr = None;
-                    pending_next = None;
-                    queue.rescan(&cfg.photo_dir, cfg.order, &cfg.hidden_photos);
-                }
-                UiAction::Quit => {
-                    radio.stop();
-                    alarm_ringer.stop();
-                    cfg.save(&config_dir);
-                    break;
-                }
+            // Region D (tail): translate the UI action and advance state.
+            if !st.after_frame(&mut gfx, &config_dir, ui_action.unwrap_or(UiAction::None)) {
+                break;
             }
         }
 
@@ -1482,16 +862,16 @@ pub fn android_main(app: AndroidApp) {
         }
 
         // Hand the slide slots to the post-loop cleanup bindings.
-        exit_outgoing = outgoing.take();
-        exit_prev = prev_slide.take();
-        exit_curr = current.take();
-        exit_next = next_slide.take();
+        exit_outgoing = st.outgoing.take();
+        exit_prev = st.prev_slide.take();
+        exit_curr = st.current.take();
+        exit_next = st.next_slide.take();
     }
 
     alog("FrameViewer exiting cleanly");
     set_launcher_overlay_visible(true);
     if surface.is_some() {
-        if let Some(g) = gl.as_ref() {
+        if let Some(g) = gfx.gl.as_ref() {
             if let Some(s) = exit_outgoing.take() {
                 s.destroy(g);
             }
