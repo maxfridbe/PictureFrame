@@ -80,6 +80,7 @@ jobs:
           echo "BUILD_TOOLS=${BT_DIR}" >> "$GITHUB_ENV"
           echo "NDK: ${NDK_DIR}"
           echo "Build tools: ${BT_DIR}"
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-30" >/dev/null || true
 
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/release.keystore
