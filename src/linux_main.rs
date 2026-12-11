@@ -148,7 +148,7 @@ impl ApplicationHandler for App {
         match egui_glow::Painter::new(
             std::sync::Arc::clone(&glow_ctx),
             "",
-            Some(egui_glow::ShaderVersion::Es100),
+            Some(egui_glow::ShaderVersion::Es300),
             false,
         ) {
             Ok(p) => self.gfx.egui_painter = Some(p),
@@ -157,7 +157,7 @@ impl ApplicationHandler for App {
         match egui_glow::Painter::new(
             std::sync::Arc::clone(&glow_ctx),
             "",
-            Some(egui_glow::ShaderVersion::Es100),
+            Some(egui_glow::ShaderVersion::Es300),
             false,
         ) {
             Ok(p) => self.gfx.clock_painter = Some(p),
@@ -267,10 +267,10 @@ impl ApplicationHandler for App {
 
         // Clear BEFORE the shared draw so the slide/egui passes are not
         // erased afterwards.
-        let glow_ctx = self.gfx.gl.as_ref().expect("glow context missing");
+        let glow_ctx: &glow::Context = self.gfx.gl.as_ref().expect("glow context missing");
         unsafe {
-            glow::HasContext::clear_color(&**glow_ctx, 0.0, 0.0, 0.0, 1.0);
-            glow::HasContext::clear(&**glow_ctx, glow::COLOR_BUFFER_BIT);
+            glow::HasContext::clear_color(glow_ctx, 0.0, 0.0, 0.0, 1.0);
+            glow::HasContext::clear(glow_ctx, glow::COLOR_BUFFER_BIT);
         }
 
         let carousel_offset = self
