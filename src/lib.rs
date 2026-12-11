@@ -22,8 +22,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
 use android_activity::input::{InputEvent, MotionAction};
+#[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+#[cfg(target_os = "android")]
 use khronos_egl as egl;
 
 use crate::config::{BootTheme, ClockStyle, DisplayMode, FrameConfig};
@@ -51,6 +54,7 @@ const ANDROID_LOG_INFO: i32 = 4;
 /// Duration of the card-swipe settle animation in seconds.
 const SWIPE_ANIM_SECS: f32 = 0.24;
 
+#[cfg(target_os = "android")]
 unsafe extern "C" {
     fn __android_log_print(
         prio: i32,
@@ -60,6 +64,26 @@ unsafe extern "C" {
     ) -> i32;
     fn dlopen(filename: *const std::os::raw::c_char, flag: std::os::raw::c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const std::os::raw::c_char) -> *mut c_void;
+}
+
+/// Writes a log line to Android logcat under tag `FrameViewer`.
+#[cfg(target_os = "android")]
+fn alog(msg: &str) {
+    let Ok(c_msg) = CString::new(msg) else {
+        return;
+    };
+    let tag = c"FrameViewer";
+    let fmt = c"%s";
+    // SAFETY: `tag`, `fmt`, and `c_msg` are valid NUL-terminated C strings.
+    unsafe {
+        __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), fmt.as_ptr(), c_msg.as_ptr());
+    }
+}
+
+/// Non-Android log sink: stderr under the same tag.
+#[cfg(not(target_os = "android"))]
+fn alog(msg: &str) {
+    eprintln!("[FrameViewer] {msg}");
 }
 
 /// Which slide swap to commit once a card-swipe animation finishes.
@@ -92,19 +116,6 @@ impl SwipeAnim {
     /// Returns whether the animation has reached its target.
     fn is_done(&self) -> bool {
         self.elapsed >= self.duration
-    }
-}
-
-/// Writes a log line to Android logcat under tag `FrameViewer`.
-fn alog(msg: &str) {
-    let Ok(c_msg) = CString::new(msg) else {
-        return;
-    };
-    let tag = c"FrameViewer";
-    let fmt = c"%s";
-    // SAFETY: `tag`, `fmt`, and `c_msg` are valid NUL-terminated C strings.
-    unsafe {
-        __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), fmt.as_ptr(), c_msg.as_ptr());
     }
 }
 
@@ -227,6 +238,7 @@ fn set_launcher_overlay_visible(visible: bool) {
 }
 
 /// NativeActivity entry point invoked by `android-activity`.
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     let _ = log::set_logger(&LOGGER);
