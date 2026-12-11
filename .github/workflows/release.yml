@@ -31,7 +31,9 @@ jobs:
             SEQ=$(printf "%02d" $((10#$NUM + 1)))
           fi
           VERSION="${PREFIX}.${SEQ}"
-          CARGO_VER="$((10#$YY)).$((10#$MMDD)).$((10#$SEQ))"
+          MM=$(date -u +%m)
+          DD=$(date -u +%d)
+          CARGO_VER="$((10#$YY)).$((10#$MM)).$((10#$DD))"
           VCODE="${YY}${MMDD}${SEQ}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "cargo_ver=${CARGO_VER}" >> "$GITHUB_OUTPUT"
