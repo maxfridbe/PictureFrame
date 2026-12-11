@@ -33,17 +33,15 @@ jobs:
           VERSION="${PREFIX}.${SEQ}"
           MM=$(date -u +%m)
           DD=$(date -u +%d)
-          CARGO_VER="$((10#$YY)).$((10#$MM)).$((10#$DD))"
-          VCODE="${YY}${MMDD}${SEQ}"
+          PATCH=$((10#$DD * 10 + 10#$SEQ))
+          CARGO_VER="$((10#$YY)).$((10#$MM)).${PATCH}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "cargo_ver=${CARGO_VER}" >> "$GITHUB_OUTPUT"
-          echo "vcode=${VCODE}" >> "$GITHUB_OUTPUT"
-          echo "Building PictureFrame version ${VERSION} (cargo ${CARGO_VER}, versionCode ${VCODE})"
+          echo "Building PictureFrame version ${VERSION} (cargo ${CARGO_VER})"
 
       - name: Inject version into Cargo.toml
         run: |
           sed -i '0,/^version = .*/s//version = "${{ steps.ver.outputs.cargo_ver }}"/' Cargo.toml
-          sed -i "s/^version_code = .*/version_code = ${{ steps.ver.outputs.vcode }}/" Cargo.toml
 
       - name: Install Rust toolchain & Android targets
         uses: dtolnay/rust-toolchain@stable

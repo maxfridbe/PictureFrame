@@ -57,7 +57,6 @@ panic = "abort"
 package = "com.vibecoding.frameviewer"
 label = "Picture Frame"
 resources = "res"
-version_code = 26121000
 
 [package.metadata.android.sdk]
 min_sdk_version = 21
