@@ -1,0 +1,575 @@
+// Rust guideline compliant 2026-02-21
+
+//! Streaming internet radio player using pure-Rust MP3 decoding (`symphonia`) and Android `AAudio`.
+
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+/// `RTLD_NOW` flag passed to `dlopen` when loading `libaaudio.so`.
+const RTLD_NOW: c_int = 2;
+
+/// AAudio output direction constant (`AAUDIO_DIRECTION_OUTPUT`).
+const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+
+/// AAudio 16-bit signed PCM format (`AAUDIO_FORMAT_PCM_I16`).
+const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+
+/// AAudio write timeout in nanoseconds (250 ms).
+const AAUDIO_WRITE_TIMEOUT_NS: i64 = 250_000_000;
+
+/// Browser User-Agent required by SomaFM/Icecast servers (custom agents get HTTP 403).
+const RADIO_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// Built-in curated internet radio stations (direct HTTPS MP3 streams).
+pub const DEFAULT_STATIONS: &[(&str, &str, &str)] = &[
+    (
+        "Groove Salad",
+        "SomaFM • Ambient / Downtempo",
+        "https://ice1.somafm.com/groovesalad-128-mp3",
+    ),
+    (
+        "Drone Zone",
+        "SomaFM • Atmospheric Space",
+        "https://ice1.somafm.com/dronezone-128-mp3",
+    ),
+    (
+        "Lush",
+        "SomaFM • Mellow Vocals",
+        "https://ice1.somafm.com/lush-128-mp3",
+    ),
+    (
+        "Space Station",
+        "SomaFM • Mid-Tempo Electronica",
+        "https://ice1.somafm.com/spacestation-128-mp3",
+    ),
+    (
+        "DEF CON Radio",
+        "SomaFM • Hacker Beats",
+        "https://ice1.somafm.com/defcon-128-mp3",
+    ),
+];
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Playback status exposed to the Radio widget UI.
+#[derive(Debug, Clone)]
+pub struct RadioStatus {
+    /// Currently selected station title.
+    pub station_name: String,
+    /// Station genre/description.
+    pub station_desc: String,
+    /// Whether playback is currently active.
+    pub playing: bool,
+    /// Short human-readable state (`Stopped`, `Buffering...`, `Playing`, or error).
+    pub state_text: String,
+    /// Current radio volume percentage (`0..=100`).
+    pub volume_pct: u32,
+}
+
+/// Controls background internet radio streaming.
+pub struct RadioPlayer {
+    station_idx: usize,
+    stop_flag: Arc<AtomicBool>,
+    volume_pct: Arc<AtomicU32>,
+    status: Arc<Mutex<RadioStatus>>,
+}
+
+impl RadioPlayer {
+    /// Creates a stopped radio player initialized to the first station.
+    pub fn new() -> Self {
+        let (name, desc, _) = DEFAULT_STATIONS[0];
+        Self {
+            station_idx: 0,
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            volume_pct: Arc::new(AtomicU32::new(80)),
+            status: Arc::new(Mutex::new(RadioStatus {
+                station_name: name.to_owned(),
+                station_desc: desc.to_owned(),
+                playing: false,
+                state_text: "Stopped".to_owned(),
+                volume_pct: 80,
+            })),
+        }
+    }
+
+    /// Increases radio playback volume (software gain + Android media volume).
+    pub fn volume_up(&mut self) {
+        let cur = self.volume_pct.load(Ordering::Relaxed);
+        let next = (cur + 10).min(100);
+        self.volume_pct.store(next, Ordering::Relaxed);
+        if let Ok(mut st) = self.status.lock() {
+            st.volume_pct = next;
+        }
+        send_android_volume_key(24); // KEYCODE_VOLUME_UP
+    }
+
+    /// Decreases radio playback volume (software gain + Android media volume).
+    pub fn volume_down(&mut self) {
+        let cur = self.volume_pct.load(Ordering::Relaxed);
+        let next = cur.saturating_sub(10);
+        self.volume_pct.store(next, Ordering::Relaxed);
+        if let Ok(mut st) = self.status.lock() {
+            st.volume_pct = next;
+        }
+        send_android_volume_key(25); // KEYCODE_VOLUME_DOWN
+    }
+
+    /// Returns a snapshot of the current radio state.
+    pub fn status(&self) -> RadioStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| RadioStatus {
+                station_name: "Radio".to_owned(),
+                station_desc: String::new(),
+                playing: false,
+                state_text: "Stopped".to_owned(),
+                volume_pct: 80,
+            })
+    }
+
+    /// Toggles between playing and stopped.
+    pub fn toggle(&mut self) {
+        if !self.stop_flag.load(Ordering::Relaxed) {
+            self.stop();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Stops any active stream.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let (name, desc, _) = DEFAULT_STATIONS[self.station_idx];
+        if let Ok(mut st) = self.status.lock() {
+            st.station_name = name.to_owned();
+            st.station_desc = desc.to_owned();
+            st.playing = false;
+            st.state_text = "Stopped".to_owned();
+        }
+    }
+
+    /// Advances to the next station and plays it if currently active.
+    pub fn next_station(&mut self) {
+        let was_playing = !self.stop_flag.load(Ordering::Relaxed);
+        self.stop();
+        self.station_idx = (self.station_idx + 1) % DEFAULT_STATIONS.len();
+        self.update_station_meta();
+        if was_playing {
+            self.play();
+        }
+    }
+
+    /// Moves to the previous station and plays it if currently active.
+    pub fn prev_station(&mut self) {
+        let was_playing = !self.stop_flag.load(Ordering::Relaxed);
+        self.stop();
+        self.station_idx =
+            (self.station_idx + DEFAULT_STATIONS.len() - 1) % DEFAULT_STATIONS.len();
+        self.update_station_meta();
+        if was_playing {
+            self.play();
+        }
+    }
+
+    /// Updates displayed station metadata when stopped.
+    fn update_station_meta(&self) {
+        let (name, desc, _) = DEFAULT_STATIONS[self.station_idx];
+        if let Ok(mut st) = self.status.lock() {
+            st.station_name = name.to_owned();
+            st.station_desc = desc.to_owned();
+        }
+    }
+
+    /// Starts streaming the currently selected station on a background thread.
+    pub fn play(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop);
+
+        let (name, desc, url) = DEFAULT_STATIONS[self.station_idx];
+        if let Ok(mut st) = self.status.lock() {
+            st.station_name = name.to_owned();
+            st.station_desc = desc.to_owned();
+            st.playing = true;
+            st.state_text = "Buffering...".to_owned();
+        }
+
+        let status = Arc::clone(&self.status);
+        let vol = Arc::clone(&self.volume_pct);
+        let url_owned = url.to_owned();
+        let _ = thread::Builder::new()
+            .name("radio-stream".to_owned())
+            .spawn(move || {
+                if let Err(err) = stream_mp3_to_aaudio(&url_owned, &stop, &vol, &status) {
+                    if !stop.load(Ordering::Relaxed) {
+                        log::warn!("Radio stream error: {err:#}");
+                        if let Ok(mut st) = status.lock() {
+                            st.playing = false;
+                            st.state_text = format!("Err: {err}");
+                        }
+                    }
+                }
+            });
+    }
+}
+
+/// Nudges Android's system media volume asynchronously (`24` = up, `25` = down).
+fn send_android_volume_key(keycode: i32) {
+    let _ = thread::Builder::new()
+        .name("vol-key".to_owned())
+        .spawn(move || {
+            let _ = std::process::Command::new("/system/xbin/su")
+                .args(["0", "input", "keyevent", &keycode.to_string()])
+                .status();
+        });
+}
+
+/// Connects to an HTTP MP3 stream, decodes with `symphonia`, and writes PCM to Android `AAudio`.
+fn stream_mp3_to_aaudio(
+    url: &str,
+    stop: &AtomicBool,
+    volume_pct: &AtomicU32,
+    status: &Mutex<RadioStatus>,
+) -> Result<()> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .user_agent(RADIO_USER_AGENT)
+        .build();
+    log::info!("Radio connecting to {url}");
+    let resp = agent
+        .get(url)
+        .set("Accept", "*/*")
+        .call()
+        .with_context(|| format!("failed to connect to {url}"))?;
+    let reader: Box<dyn Read + Send + Sync> = Box::new(resp.into_reader());
+    let media_source: Box<dyn MediaSource> = Box::new(ReadOnlySource::new(reader));
+    let mss = MediaSourceStream::new(media_source, Default::default());
+
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .context("failed to probe MP3 stream")?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .context("no audio track in stream")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .context("failed to create MP3 decoder")?;
+
+    let mut output: Option<AAudioOut> = None;
+    let mut sample_buf: Option<SampleBuffer<i16>> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else {
+            continue;
+        };
+
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1) as i32;
+        let sample_rate = spec.rate as i32;
+
+        if output.is_none() {
+            log::info!("Radio probed MP3 {sample_rate}Hz {channels}ch, opening AAudio");
+            let out = AAudioOut::open(sample_rate, channels)?;
+            output = Some(out);
+            log::info!("Radio AAudio stream started");
+            if let Ok(mut st) = status.lock() {
+                st.playing = true;
+                st.state_text = "Playing".to_owned();
+            }
+        }
+
+        let buf = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
+        buf.copy_interleaved_ref(decoded);
+        let gain = (volume_pct.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 1.5);
+        let raw_samples = buf.samples();
+        let scaled: Vec<i16> = if (gain - 1.0).abs() > 0.01 {
+            raw_samples
+                .iter()
+                .map(|&s| ((s as f32) * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+                .collect()
+        } else {
+            raw_samples.to_vec()
+        };
+        let num_frames = (scaled.len() as i32) / channels;
+        if let Some(out) = output.as_ref() {
+            out.write_i16(&scaled, num_frames, channels, stop);
+        }
+    }
+
+    Ok(())
+}
+
+/// Dynamic FFI handle to Android's `libaaudio.so` output stream.
+struct AAudioOut {
+    stream: *mut c_void,
+    fn_write: unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32,
+    fn_stop: unsafe extern "C" fn(*mut c_void) -> i32,
+    fn_close: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+impl AAudioOut {
+    /// Opens and starts an `AAudio` stereo/mono `PCM_I16` output stream.
+    fn open(sample_rate: i32, channels: i32) -> Result<Self> {
+        // SAFETY: `libaaudio.so` is a standard Android 8.1+ system library.
+        let lib = unsafe { dlopen(c"libaaudio.so".as_ptr(), RTLD_NOW) };
+        if lib.is_null() {
+            bail!("libaaudio.so unavailable");
+        }
+
+        macro_rules! load_fn {
+            ($name:literal, $ty:ty) => {{
+                let cname = CString::new($name).unwrap();
+                // SAFETY: `lib` is a valid dlopen handle and `cname` is NUL-terminated.
+                let ptr = unsafe { dlsym(lib, cname.as_ptr()) };
+                if ptr.is_null() {
+                    bail!("missing AAudio symbol {}", $name);
+                }
+                // SAFETY: Symbol signature matches Android NDK `aaudio/AAudio.h`.
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+
+        let create_builder = load_fn!(
+            "AAudio_createStreamBuilder",
+            unsafe extern "C" fn(*mut *mut c_void) -> i32
+        );
+        let set_dir = load_fn!(
+            "AAudioStreamBuilder_setDirection",
+            unsafe extern "C" fn(*mut c_void, i32)
+        );
+        let set_rate = load_fn!(
+            "AAudioStreamBuilder_setSampleRate",
+            unsafe extern "C" fn(*mut c_void, i32)
+        );
+        let set_ch = load_fn!(
+            "AAudioStreamBuilder_setChannelCount",
+            unsafe extern "C" fn(*mut c_void, i32)
+        );
+        let set_fmt = load_fn!(
+            "AAudioStreamBuilder_setFormat",
+            unsafe extern "C" fn(*mut c_void, i32)
+        );
+        let open_stream = load_fn!(
+            "AAudioStreamBuilder_openStream",
+            unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32
+        );
+        let delete_builder = load_fn!(
+            "AAudioStreamBuilder_delete",
+            unsafe extern "C" fn(*mut c_void) -> i32
+        );
+        let request_start = load_fn!(
+            "AAudioStream_requestStart",
+            unsafe extern "C" fn(*mut c_void) -> i32
+        );
+        let fn_write = load_fn!(
+            "AAudioStream_write",
+            unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32
+        );
+        let fn_stop = load_fn!(
+            "AAudioStream_requestStop",
+            unsafe extern "C" fn(*mut c_void) -> i32
+        );
+        let fn_close = load_fn!(
+            "AAudioStream_close",
+            unsafe extern "C" fn(*mut c_void) -> i32
+        );
+
+        let mut builder: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Passing valid out-pointer to AAudio builder creation.
+        let rc = unsafe { create_builder(&mut builder) };
+        if rc != 0 || builder.is_null() {
+            bail!("AAudio_createStreamBuilder failed: {rc}");
+        }
+
+        // SAFETY: `builder` is valid until `delete_builder`.
+        unsafe {
+            set_dir(builder, AAUDIO_DIRECTION_OUTPUT);
+            set_rate(builder, sample_rate);
+            set_ch(builder, channels);
+            set_fmt(builder, AAUDIO_FORMAT_PCM_I16);
+            // Explicitly request SHARED mode (0) and NONE performance mode (10) for Android 8.1 stability.
+            let p_share = dlsym(lib, c"AAudioStreamBuilder_setSharingMode".as_ptr());
+            if !p_share.is_null() {
+                let set_share: unsafe extern "C" fn(*mut c_void, i32) =
+                    std::mem::transmute(p_share);
+                set_share(builder, 0);
+            }
+            let p_perf = dlsym(lib, c"AAudioStreamBuilder_setPerformanceMode".as_ptr());
+            if !p_perf.is_null() {
+                let set_perf: unsafe extern "C" fn(*mut c_void, i32) =
+                    std::mem::transmute(p_perf);
+                set_perf(builder, 10);
+            }
+        }
+
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `builder` is valid and `stream` is a valid out-pointer.
+        let rc = unsafe { open_stream(builder, &mut stream) };
+        // SAFETY: Always free builder after `openStream`.
+        unsafe {
+            let _ = delete_builder(builder);
+        }
+        if rc != 0 || stream.is_null() {
+            bail!("AAudioStreamBuilder_openStream failed: {rc}");
+        }
+
+        // SAFETY: `stream` is a newly opened valid AAudioStream.
+        let rc = unsafe { request_start(stream) };
+        if rc != 0 {
+            // SAFETY: Close stream before returning error.
+            unsafe {
+                let _ = fn_close(stream);
+            }
+            bail!("AAudioStream_requestStart failed: {rc}");
+        }
+
+        Ok(Self {
+            stream,
+            fn_write,
+            fn_stop,
+            fn_close,
+        })
+    }
+
+    /// Writes interleaved `i16` PCM frames to the running AAudio stream, handling partial writes.
+    fn write_i16(&self, samples: &[i16], num_frames: i32, channels: i32, stop: &AtomicBool) {
+        let mut written = 0i32;
+        while written < num_frames && !stop.load(Ordering::Relaxed) {
+            let offset = (written * channels) as usize;
+            let remaining = num_frames - written;
+            // SAFETY: `self.stream` is valid and `samples[offset..]` holds `remaining * channels` i16s.
+            let rc = unsafe {
+                (self.fn_write)(
+                    self.stream,
+                    samples[offset..].as_ptr().cast::<c_void>(),
+                    remaining,
+                    AAUDIO_WRITE_TIMEOUT_NS,
+                )
+            };
+            if rc > 0 {
+                written += rc;
+            } else if rc == 0 {
+                thread::sleep(Duration::from_millis(5));
+            } else {
+                log::warn!("AAudioStream_write returned {rc}");
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for AAudioOut {
+    fn drop(&mut self) {
+        // SAFETY: `self.stream` is owned by `self` and closed once on drop.
+        unsafe {
+            let _ = (self.fn_stop)(self.stream);
+            let _ = (self.fn_close)(self.stream);
+        }
+    }
+}
+
+/// Full-volume AAudio timer alarm ringer (plays pulsing dual-tone chime until cleared).
+pub struct AlarmRinger {
+    stop_flag: Arc<AtomicBool>,
+    ringing: bool,
+}
+
+impl Default for AlarmRinger {
+    fn default() -> Self {
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            ringing: false,
+        }
+    }
+}
+
+impl AlarmRinger {
+    /// Starts the repeating alarm chime on a background thread if not already ringing.
+    pub fn start(&mut self) {
+        if self.ringing {
+            return;
+        }
+        self.ringing = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop);
+        let _ = thread::Builder::new()
+            .name("timer-alarm-ring".to_owned())
+            .spawn(move || {
+                // Ensure Android media stream volume is audible when alarm fires.
+                let _ = std::process::Command::new("/system/xbin/su")
+                    .args(["0", "media", "volume", "--stream", "3", "--set", "13"])
+                    .status();
+                let Ok(out) = AAudioOut::open(44_100, 2) else {
+                    log::warn!("Timer alarm: failed to open AAudio");
+                    return;
+                };
+                log::info!("Timer alarm: full audio ring started");
+                let sr = 44_100.0_f32;
+                let chunk_frames = 1024usize;
+                let mut pcm = vec![0i16; chunk_frames * 2];
+                let mut sample_idx: u64 = 0;
+                // Auto-stop after 5 minutes if unattended.
+                let max_samples: u64 = 44_100 * 300;
+                while !stop.load(Ordering::Relaxed) && sample_idx < max_samples {
+                    for i in 0..chunk_frames {
+                        let t = sample_idx as f32 / sr;
+                        // 1.0s repeating pattern: triple-beep chime (0..0.14, 0.20..0.34, 0.40..0.54)
+                        let phase = t % 1.0;
+                        let on = (phase < 0.14)
+                            || (phase >= 0.20 && phase < 0.34)
+                            || (phase >= 0.40 && phase < 0.54);
+                        let amp = if on { 26_000.0_f32 } else { 0.0 };
+                        let s1 = (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                        let s2 = (2.0 * std::f32::consts::PI * 1318.5 * t).sin();
+                        let val = ((s1 * 0.6 + s2 * 0.4) * amp) as i16;
+                        pcm[i * 2] = val;
+                        pcm[i * 2 + 1] = val;
+                        sample_idx += 1;
+                    }
+                    out.write_i16(&pcm, chunk_frames as i32, 2, &stop);
+                }
+                log::info!("Timer alarm: audio ring stopped");
+            });
+    }
+
+    /// Silences the alarm chime immediately.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.ringing = false;
+    }
+}

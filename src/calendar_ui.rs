@@ -1,0 +1,1155 @@
+// Rust guideline compliant 2026-02-21
+//! Fullscreen Skylight-style 4x2 week calendar view with inline event editor,
+//! touch on-screen keyboard, and event date/time proximity scoring.
+
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveTime, Timelike};
+use egui::{
+    Align, Align2, Color32, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
+    Stroke, Vec2,
+};
+
+use crate::widgets::UpcomingItem;
+
+/// Pastel card palette `(fill, left_stripe)` matching the Skylight-style week view.
+const EVENT_PALETTE: [(Color32, Color32); 5] = [
+    (Color32::from_rgb(254, 243, 199), Color32::from_rgb(217, 119, 6)),   // Warm yellow
+    (Color32::from_rgb(220, 237, 200), Color32::from_rgb(85, 139, 47)),   // Sage green
+    (Color32::from_rgb(237, 213, 254), Color32::from_rgb(147, 51, 234)),  // Soft lavender
+    (Color32::from_rgb(254, 205, 211), Color32::from_rgb(225, 29, 72)),   // Soft coral
+    (Color32::from_rgb(219, 234, 254), Color32::from_rgb(37, 99, 235)),   // Sky blue
+];
+
+/// Active text field targeted by the built-in touch keyboard in the event editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EditorField {
+    #[default]
+    Title,
+    When,
+    Subtitle,
+}
+
+/// Inline Add/Edit event dialog state.
+#[derive(Debug, Clone)]
+struct EventEditor {
+    /// `Some(idx)` when editing an existing event in `upcoming`, `None` when creating a new one.
+    index: Option<usize>,
+    when: String,
+    title: String,
+    subtitle: String,
+    badge: String,
+    active_field: EditorField,
+    shift: bool,
+}
+
+/// Persistent state for the fullscreen Skylight-style week calendar view.
+#[derive(Debug, Default)]
+pub struct CalendarModalState {
+    /// Whether the fullscreen week calendar is currently open.
+    pub open: bool,
+    /// Week offset relative to the current week (`0` = starting today, `+1` = next week, etc.).
+    week_offset: i64,
+    /// Optional event title highlighted after an `.ics` import.
+    highlight_title: Option<String>,
+    /// Optional inline Add/Edit dialog.
+    editor: Option<EventEditor>,
+}
+
+impl CalendarModalState {
+    /// Opens the fullscreen week calendar view anchored to the current week.
+    pub fn open_view(&mut self) {
+        self.open = true;
+        self.week_offset = 0;
+        self.highlight_title = None;
+        self.editor = None;
+    }
+
+    /// Opens the fullscreen week calendar directly to the week containing `target_date`
+    /// and highlights the newly imported event title (if provided).
+    pub fn open_to_date(
+        &mut self,
+        target_date: NaiveDate,
+        today: NaiveDate,
+        highlight_title: Option<String>,
+    ) {
+        self.open = true;
+        let delta_days = (target_date - today).num_days();
+        self.week_offset = delta_days.div_euclid(7);
+        self.highlight_title = highlight_title;
+        self.editor = None;
+    }
+
+    /// Closes the fullscreen week calendar view.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.highlight_title = None;
+        self.editor = None;
+    }
+}
+
+/// Parses a human-friendly event date/time string (e.g. `"Tomorrow • 4 am"`, `"Dec 12 • 6:30 pm"`,
+/// `"Wed, Dec 16"`, `"2026-12-12 18:30"`) into `(NaiveDate, Option<(hour24, minute)>)`.
+pub fn parse_event_datetime(
+    when: &str,
+    now_local: DateTime<FixedOffset>,
+) -> Option<(NaiveDate, Option<(u32, u32)>)> {
+    let today = now_local.date_naive();
+    let lower = when.to_ascii_lowercase();
+    let time_opt = parse_time_of_day(&lower);
+
+    if lower.contains("today") {
+        return Some((today, time_opt));
+    }
+    if lower.contains("tomorrow") {
+        return Some((today + ChronoDuration::days(1), time_opt));
+    }
+    if lower.contains("yesterday") {
+        return Some((today - ChronoDuration::days(1), time_opt));
+    }
+
+    // ISO YYYY-MM-DD anywhere in string.
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
+            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
+                return Some((d, time_opt));
+            }
+        }
+    }
+
+    // Month name + day number (e.g., "Dec 12", "Oct 17", "August 23").
+    let months: [(&str, u32); 12] = [
+        ("jan", 1),
+        ("feb", 2),
+        ("mar", 3),
+        ("apr", 4),
+        ("may", 5),
+        ("jun", 6),
+        ("jul", 7),
+        ("aug", 8),
+        ("sep", 9),
+        ("oct", 10),
+        ("nov", 11),
+        ("dec", 12),
+    ];
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        for &(m_prefix, m_num) in &months {
+            if tok.starts_with(m_prefix) && i + 1 < tokens.len() {
+                if let Ok(day) = tokens[i + 1].parse::<u32>() {
+                    if (1..=31).contains(&day) {
+                        // Optional explicit year right after day.
+                        let year = tokens
+                            .get(i + 2)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .filter(|&y| (2000..=2100).contains(&y))
+                            .unwrap_or_else(|| {
+                                let candidate = NaiveDate::from_ymd_opt(today.year(), m_num, day);
+                                if let Some(d) = candidate {
+                                    // If date is > 180 days in the past, assume next year.
+                                    if (today - d).num_days() > 180 {
+                                        today.year() + 1
+                                    } else {
+                                        today.year()
+                                    }
+                                } else {
+                                    today.year()
+                                }
+                            });
+                        if let Some(d) = NaiveDate::from_ymd_opt(year, m_num, day) {
+                            return Some((d, time_opt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Numeric MM/DD(/YYYY).
+    for tok in lower.split_whitespace() {
+        let parts: Vec<&str> = tok.split('/').collect();
+        if parts.len() >= 2 {
+            if let (Ok(m), Ok(d)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                let y = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .map(|y| if y < 100 { 2000 + y } else { y })
+                    .unwrap_or(today.year());
+                if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                    return Some((date, time_opt));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extracts an optional `(hour24, minute)` from strings like `"6:30 pm"`, `"4 am"`, `"18:30"`.
+fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).copied().unwrap_or("");
+        // Case 1: "6:30pm" or "6:30" followed by "pm"/"am" or 24h "18:30"
+        if let Some((h_s, rest)) = tok.split_once(':') {
+            let (m_s, inline_ampm) = if let Some(s) = rest.strip_suffix("am") {
+                (s, Some(false))
+            } else if let Some(s) = rest.strip_suffix("pm") {
+                (s, Some(true))
+            } else {
+                (rest, None)
+            };
+            if let (Ok(mut h), Ok(m)) = (h_s.parse::<u32>(), m_s.parse::<u32>()) {
+                if m < 60 && h <= 23 {
+                    let ampm = inline_ampm.or_else(|| match next {
+                        "am" => Some(false),
+                        "pm" => Some(true),
+                        _ => None,
+                    });
+                    if let Some(is_pm) = ampm {
+                        if is_pm && h < 12 {
+                            h += 12;
+                        } else if !is_pm && h == 12 {
+                            h = 0;
+                        }
+                    }
+                    return Some((h, m));
+                }
+            }
+        }
+        // Case 2: "4pm" / "4am" or "4" followed by "pm"/"am"
+        if let Some(s) = tok.strip_suffix("am").or_else(|| tok.strip_suffix("pm")) {
+            let is_pm = tok.ends_with("pm");
+            if let Ok(mut h) = s.parse::<u32>() {
+                if (1..=12).contains(&h) {
+                    if is_pm && h < 12 {
+                        h += 12;
+                    } else if !is_pm && h == 12 {
+                        h = 0;
+                    }
+                    return Some((h, 0));
+                }
+            }
+        } else if matches!(next, "am" | "pm") {
+            if let Ok(mut h) = tok.parse::<u32>() {
+                if (1..=12).contains(&h) {
+                    if next == "pm" && h < 12 {
+                        h += 12;
+                    } else if next == "am" && h == 12 {
+                        h = 0;
+                    }
+                    return Some((h, 0));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Computes how close an event's date/time is to `now_local` in `[0.0, 1.0]`, plus an optional
+/// short urgency badge (`"NOW"`, `"IN 2H"`, `"TODAY"`, `"TOMORROW"`).
+///
+/// - `> 72 hours` away -> `0.0` (standard translucent ambient card)
+/// - `72 hours -> 0 hours` -> ramps smoothly toward `1.0` (solid high-contrast background)
+/// - Happening now (`-3h..=0h`) -> `1.0`
+pub fn event_closeness(
+    when: &str,
+    now_local: DateTime<FixedOffset>,
+) -> (f32, Option<String>) {
+    let Some((date, time_opt)) = parse_event_datetime(when, now_local) else {
+        return (0.0, None);
+    };
+    let naive_time = time_opt
+        .and_then(|(h, m)| NaiveTime::from_hms_opt(h, m, 0))
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
+    let naive_dt = date.and_time(naive_time);
+    let now_naive = now_local.naive_local();
+    let diff_mins = (naive_dt - now_naive).num_minutes() as f32;
+    let hours = diff_mins / 60.0;
+
+    if hours < -4.0 {
+        return (0.0, None);
+    }
+    if hours <= 0.5 {
+        return (1.0, Some("NOW".to_owned()));
+    }
+    if hours >= 72.0 {
+        return (0.0, None);
+    }
+
+    // Smooth non-linear ramp: subtle at 72h, clearly solid inside 24h, max high-contrast near 0h.
+    let t = (1.0 - (hours / 72.0)).clamp(0.0, 1.0);
+    let closeness = t.powf(1.45);
+    let badge = if hours < 1.0 {
+        Some(format!("IN {}M", (diff_mins.max(1.0)) as i32))
+    } else if hours < 12.0 {
+        Some(format!("IN {}H", hours.round() as i32))
+    } else if date == now_local.date_naive() {
+        Some("TODAY".to_owned())
+    } else if date == now_local.date_naive() + ChronoDuration::days(1) {
+        Some("TOMORROW".to_owned())
+    } else {
+        None
+    };
+    (closeness, badge)
+}
+
+/// Renders the fullscreen Skylight-style 4x2 week calendar view and inline event editor.
+///
+/// Returns `true` if the user added, edited, or deleted an event (caller should persist
+/// `widgets.json`).
+pub fn draw_calendar_fullscreen(
+    ctx: &egui::Context,
+    state: &mut CalendarModalState,
+    events: &mut Vec<UpcomingItem>,
+    now_local: DateTime<FixedOffset>,
+) -> bool {
+    if !state.open {
+        return false;
+    }
+
+    let mut changed = false;
+    let screen = ctx.screen_rect();
+    let today = now_local.date_naive();
+    let week_start = today + ChronoDuration::days(state.week_offset * 7);
+    let week_end = week_start + ChronoDuration::days(6);
+    let next_week_start = week_start + ChronoDuration::days(7);
+    let next_week_end = next_week_start + ChronoDuration::days(6);
+
+    egui::Area::new(egui::Id::new("w_calendar_fullscreen"))
+        .fixed_pos(Pos2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let bg_rect = Rect::from_min_size(Pos2::ZERO, screen.size());
+            ui.painter()
+                .rect_filled(bg_rect, Rounding::ZERO, Color32::from_rgb(245, 247, 250));
+
+            Frame::none()
+                .fill(Color32::from_rgb(245, 247, 250))
+                .inner_margin(Margin::symmetric(28.0, 20.0))
+                .show(ui, |ui| {
+                    ui.set_min_size(screen.size() - Vec2::new(56.0, 40.0));
+                    ui.set_max_size(screen.size() - Vec2::new(56.0, 40.0));
+
+                    // --- Top Header Bar ---
+                    ui.horizontal(|ui| {
+                        let date_hdr = now_local.format("%B %d").to_string();
+                        let hour12 = now_local.hour12().1;
+                        let ampm = if now_local.hour12().0 { "PM" } else { "AM" };
+                        let time_hdr = format!("{hour12:02}:{:02} {ampm}", now_local.minute());
+
+                        ui.label(
+                            RichText::new(date_hdr)
+                                .size(34.0)
+                                .strong()
+                                .color(Color32::from_rgb(17, 24, 39)),
+                        );
+                        ui.label(
+                            RichText::new("  |  ")
+                                .size(30.0)
+                                .color(Color32::from_rgb(156, 163, 175)),
+                        );
+                        ui.label(
+                            RichText::new(time_hdr)
+                                .size(34.0)
+                                .color(Color32::from_rgb(31, 41, 55)),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Close button
+                            if light_pill_btn(
+                                ui,
+                                "Close",
+                                Color32::from_rgb(30, 41, 59),
+                                Color32::WHITE,
+                                96.0,
+                                42.0,
+                            ) {
+                                state.close();
+                            }
+                            ui.add_space(10.0);
+
+                            // Today jump pill (when browsing another week)
+                            if state.week_offset != 0
+                                && light_pill_btn(
+                                    ui,
+                                    "Today",
+                                    Color32::from_rgb(219, 234, 254),
+                                    Color32::from_rgb(29, 78, 216),
+                                    88.0,
+                                    42.0,
+                                )
+                            {
+                                state.week_offset = 0;
+                            }
+
+                            // Week navigation pill: < Dec 10 - Dec 16 >
+                            Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
+                                .rounding(Rounding::same(21.0))
+                                .inner_margin(Margin::symmetric(10.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.with_layout(
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("  <  ")
+                                                            .size(18.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(55, 65, 81)),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.week_offset -= 1;
+                                            }
+                                            let range_lbl = format!(
+                                                "{} {} - {} {}",
+                                                week_start.format("%b"),
+                                                week_start.day(),
+                                                week_end.format("%b"),
+                                                week_end.day()
+                                            );
+                                            ui.label(
+                                                RichText::new(range_lbl)
+                                                    .size(17.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(31, 41, 55)),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("  >  ")
+                                                            .size(18.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(55, 65, 81)),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.week_offset += 1;
+                                            }
+                                        },
+                                    );
+                                });
+                        });
+                    });
+
+                    ui.add_space(16.0);
+
+                    // --- 4x2 Week Grid ---
+                    let avail = ui.available_size();
+                    let col_gap = 14.0_f32;
+                    let row_gap = 14.0_f32;
+                    let cell_w = ((avail.x - col_gap * 3.0) / 4.0).max(200.0);
+                    let cell_h = ((avail.y - row_gap) / 2.0).max(200.0);
+
+                    // Pre-bucket events into the 7 visible days + next week count.
+                    let mut day_buckets: [Vec<usize>; 7] = Default::default();
+                    let mut unscheduled: Vec<usize> = Vec::new();
+                    let mut next_week_count: usize = 0;
+
+                    for (idx, ev) in events.iter().enumerate() {
+                        if let Some((d, _)) = parse_event_datetime(&ev.when, now_local) {
+                            let delta = (d - week_start).num_days();
+                            if (0..7).contains(&delta) {
+                                day_buckets[delta as usize].push(idx);
+                            } else if (7..14).contains(&delta) {
+                                next_week_count += 1;
+                            }
+                        } else if state.week_offset == 0 {
+                            unscheduled.push(idx);
+                        }
+                    }
+                    // Show undated events on today's card so nothing is ever hidden.
+                    day_buckets[0].extend(unscheduled);
+
+                    let mut open_editor_for: Option<EventEditor> = None;
+
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for col in 0..4 {
+                                let cell_idx = row * 4 + col;
+                                if cell_idx < 7 {
+                                    let day_date = week_start + ChronoDuration::days(cell_idx as i64);
+                                    let is_today = day_date == today;
+                                    let indices = &day_buckets[cell_idx];
+
+                                    Frame::none()
+                                        .fill(Color32::WHITE)
+                                        .stroke(Stroke::new(
+                                            if is_today { 2.0_f32 } else { 1.0_f32 },
+                                            if is_today {
+                                                Color32::from_rgb(59, 130, 246)
+                                            } else {
+                                                Color32::from_rgb(226, 232, 240)
+                                            },
+                                        ))
+                                        .rounding(Rounding::same(14.0))
+                                        .inner_margin(Margin::symmetric(14.0, 12.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(Vec2::new(cell_w - 28.0, cell_h - 24.0));
+                                            ui.set_max_size(Vec2::new(cell_w - 28.0, cell_h - 24.0));
+                                            ui.vertical(|ui| {
+                                                ui.set_width(cell_w - 28.0);
+                                                // Day card header: "Sat (23)   2 events  +"
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(day_date.format("%a").to_string())
+                                                            .size(22.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(17, 24, 39)),
+                                                    );
+                                                    if is_today {
+                                                        Frame::none()
+                                                            .fill(Color32::from_rgb(59, 130, 246))
+                                                            .rounding(Rounding::same(16.0))
+                                                            .inner_margin(Margin::symmetric(9.0, 2.0))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{}",
+                                                                        day_date.day()
+                                                                    ))
+                                                                    .size(20.0)
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                                );
+                                                            });
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(format!("{}", day_date.day()))
+                                                                .size(22.0)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(55, 65, 81)),
+                                                        );
+                                                    }
+
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            // Per-day "+" button
+                                                            let add_btn = egui::Button::new(
+                                                                RichText::new("+")
+                                                                    .size(18.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        75, 85, 99,
+                                                                    )),
+                                                            )
+                                                            .fill(Color32::from_rgb(243, 244, 246))
+                                                            .rounding(Rounding::same(14.0))
+                                                            .min_size(Vec2::splat(28.0));
+                                                            if ui.add(add_btn).clicked() {
+                                                                open_editor_for = Some(EventEditor {
+                                                                    index: None,
+                                                                    when: day_date
+                                                                        .format("%a, %b %d")
+                                                                        .to_string(),
+                                                                    title: String::new(),
+                                                                    subtitle: String::new(),
+                                                                    badge: "calendar".to_owned(),
+                                                                    active_field: EditorField::Title,
+                                                                    shift: false,
+                                                                });
+                                                            }
+                                                            ui.add_space(6.0);
+                                                            let cnt_lbl = if indices.len() == 1 {
+                                                                "1 event".to_owned()
+                                                            } else {
+                                                                format!("{} events", indices.len())
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(cnt_lbl)
+                                                                    .size(13.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        107, 114, 128,
+                                                                    )),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+
+                                                ui.add_space(10.0);
+
+                                                // Scrollable event pills inside the day card
+                                                ScrollArea::vertical()
+                                                    .id_salt(("cal_day_scroll", cell_idx))
+                                                    .max_height(cell_h - 80.0)
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(cell_w - 30.0);
+                                                        if indices.is_empty() {
+                                                            ui.add_space(36.0);
+                                                            ui.vertical_centered(|ui| {
+                                                                ui.label(
+                                                                    RichText::new("No events")
+                                                                        .size(14.0)
+                                                                        .color(Color32::from_rgb(
+                                                                            156, 163, 175,
+                                                                        )),
+                                                                );
+                                                            });
+                                                        } else {
+                                                            for &ev_idx in indices {
+                                                                let ev = &events[ev_idx];
+                                                                let (fill, stripe) = EVENT_PALETTE
+                                                                    [ev_idx % EVENT_PALETTE.len()];
+                                                                let highlighted = state
+                                                                    .highlight_title
+                                                                    .as_deref()
+                                                                    .is_some_and(|h| h == ev.title);
+                                                                if draw_event_pill(
+                                                                    ui,
+                                                                    ev,
+                                                                    fill,
+                                                                    stripe,
+                                                                    cell_w - 32.0,
+                                                                    highlighted,
+                                                                ) {
+                                                                    open_editor_for =
+                                                                        Some(EventEditor {
+                                                                            index: Some(ev_idx),
+                                                                            when: ev.when.clone(),
+                                                                            title: ev.title.clone(),
+                                                                            subtitle: ev
+                                                                                .subtitle
+                                                                                .clone(),
+                                                                            badge: ev.badge.clone(),
+                                                                            active_field:
+                                                                                EditorField::Title,
+                                                                            shift: false,
+                                                                        });
+                                                                }
+                                                                ui.add_space(7.0);
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                        });
+                                } else {
+                                    // Cell 7: "Next Week" summary & quick jump card
+                                    Frame::none()
+                                        .fill(Color32::WHITE)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgb(226, 232, 240),
+                                        ))
+                                        .rounding(Rounding::same(14.0))
+                                        .inner_margin(Margin::symmetric(14.0, 12.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(Vec2::new(cell_w - 28.0, cell_h - 24.0));
+                                            ui.set_max_size(Vec2::new(cell_w - 28.0, cell_h - 24.0));
+                                            ui.vertical(|ui| {
+                                                ui.set_width(cell_w - 28.0);
+                                                ui.label(
+                                                    RichText::new("Next Week")
+                                                        .size(22.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(17, 24, 39)),
+                                                );
+                                                ui.add_space(70.0);
+                                                ui.vertical_centered(|ui| {
+                                                    let nw_lbl = format!(
+                                                        "{} {} - {} {}",
+                                                        next_week_start.format("%b"),
+                                                        next_week_start.day(),
+                                                        next_week_end.format("%b"),
+                                                        next_week_end.day()
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(nw_lbl)
+                                                            .size(20.0)
+                                                            .color(Color32::from_rgb(75, 85, 99)),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    let cnt = if next_week_count == 1 {
+                                                        "1 scheduled event".to_owned()
+                                                    } else {
+                                                        format!("{next_week_count} scheduled events")
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(cnt)
+                                                            .size(15.0)
+                                                            .color(Color32::from_rgb(107, 114, 128)),
+                                                    );
+                                                    ui.add_space(18.0);
+                                                    if light_pill_btn(
+                                                        ui,
+                                                        "View Next Week  >",
+                                                        Color32::from_rgb(239, 246, 255),
+                                                        Color32::from_rgb(37, 99, 235),
+                                                        180.0,
+                                                        42.0,
+                                                    ) {
+                                                        state.week_offset += 1;
+                                                    }
+                                                });
+                                            });
+                                        });
+                                }
+
+                                if col < 3 {
+                                    ui.add_space(col_gap);
+                                }
+                            }
+                        });
+                        if row == 0 {
+                            ui.add_space(row_gap);
+                        }
+                    }
+
+                    if let Some(ed) = open_editor_for {
+                        state.editor = Some(ed);
+                    }
+                });
+        });
+
+    // Floating blue "+" FAB in bottom-right corner (when editor is closed)
+    if state.editor.is_none() {
+        egui::Area::new(egui::Id::new("w_calendar_fab"))
+            .fixed_pos(Pos2::new(screen.width() - 102.0, screen.height() - 102.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let fab = egui::Button::new(
+                    RichText::new("+")
+                        .size(36.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(59, 130, 246))
+                .rounding(Rounding::same(34.0))
+                .min_size(Vec2::splat(68.0));
+                if ui.add(fab).clicked() {
+                    state.editor = Some(EventEditor {
+                        index: None,
+                        when: today.format("%a, %b %d").to_string(),
+                        title: String::new(),
+                        subtitle: String::new(),
+                        badge: "calendar".to_owned(),
+                        active_field: EditorField::Title,
+                        shift: false,
+                    });
+                }
+            });
+    }
+
+    // Inline Add/Edit Event dialog + Touch OSK
+    if let Some(mut ed) = state.editor.take() {
+        let mut keep_open = true;
+        egui::Area::new(egui::Id::new("w_calendar_editor"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246)))
+                    .rounding(Rounding::same(18.0))
+                    .inner_margin(Margin::symmetric(28.0, 22.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(860.0);
+                        ui.horizontal(|ui| {
+                            let hdr = if ed.index.is_some() {
+                                "Edit Calendar Event"
+                            } else {
+                                "New Calendar Event"
+                            };
+                            ui.label(
+                                RichText::new(hdr)
+                                    .size(24.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(17, 24, 39)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if light_pill_btn(
+                                    ui,
+                                    "Cancel",
+                                    Color32::from_rgb(243, 244, 246),
+                                    Color32::from_rgb(55, 65, 81),
+                                    96.0,
+                                    38.0,
+                                ) {
+                                    keep_open = false;
+                                }
+                                ui.add_space(8.0);
+                                if light_pill_btn(
+                                    ui,
+                                    "Save",
+                                    Color32::from_rgb(37, 99, 235),
+                                    Color32::WHITE,
+                                    96.0,
+                                    38.0,
+                                ) && !ed.title.trim().is_empty()
+                                {
+                                    let item = UpcomingItem {
+                                        when: if ed.when.trim().is_empty() {
+                                            today.format("%a, %b %d").to_string()
+                                        } else {
+                                            ed.when.trim().to_owned()
+                                        },
+                                        title: ed.title.trim().to_owned(),
+                                        subtitle: ed.subtitle.trim().to_owned(),
+                                        badge: if ed.badge.is_empty() {
+                                            "calendar".to_owned()
+                                        } else {
+                                            ed.badge.clone()
+                                        },
+                                    };
+                                    if let Some(idx) = ed.index {
+                                        if idx < events.len() {
+                                            events[idx] = item;
+                                        }
+                                    } else {
+                                        events.insert(0, item);
+                                    }
+                                    changed = true;
+                                    keep_open = false;
+                                }
+                                if let Some(idx) = ed.index {
+                                    ui.add_space(8.0);
+                                    if light_pill_btn(
+                                        ui,
+                                        "Delete",
+                                        Color32::from_rgb(220, 38, 38),
+                                        Color32::WHITE,
+                                        96.0,
+                                        38.0,
+                                    ) {
+                                        if idx < events.len() {
+                                            events.remove(idx);
+                                            changed = true;
+                                        }
+                                        keep_open = false;
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(14.0);
+
+                        // Selectable input fields
+                        draw_editor_field(
+                            ui,
+                            "Event Title",
+                            &ed.title,
+                            ed.active_field == EditorField::Title,
+                            || ed.active_field = EditorField::Title,
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(410.0);
+                                draw_editor_field(
+                                    ui,
+                                    "Date & Time (e.g. Fri, Dec 11 • 6:30 pm)",
+                                    &ed.when,
+                                    ed.active_field == EditorField::When,
+                                    || ed.active_field = EditorField::When,
+                                );
+                            });
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(410.0);
+                                draw_editor_field(
+                                    ui,
+                                    "Location / Note",
+                                    &ed.subtitle,
+                                    ed.active_field == EditorField::Subtitle,
+                                    || ed.active_field = EditorField::Subtitle,
+                                );
+                            });
+                        });
+
+                        ui.add_space(14.0);
+
+                        // Built-in touchscreen QWERTY keyboard
+                        let target_str = match ed.active_field {
+                            EditorField::Title => &mut ed.title,
+                            EditorField::When => &mut ed.when,
+                            EditorField::Subtitle => &mut ed.subtitle,
+                        };
+                        draw_touch_keyboard(ui, target_str, &mut ed.shift);
+                    });
+            });
+
+        if keep_open {
+            state.editor = Some(ed);
+        }
+    }
+
+    changed
+}
+
+/// Renders one pastel Skylight-style event pill with a bold left accent stripe.
+/// Returns `true` if tapped.
+fn draw_event_pill(
+    ui: &mut egui::Ui,
+    ev: &UpcomingItem,
+    fill: Color32,
+    stripe: Color32,
+    width: f32,
+    highlighted: bool,
+) -> bool {
+    let resp = Frame::none()
+        .fill(fill)
+        .stroke(if highlighted {
+            Stroke::new(2.5_f32, Color32::from_rgb(37, 99, 235))
+        } else {
+            Stroke::NONE
+        })
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin {
+            left: 14.0,
+            right: 10.0,
+            top: 9.0,
+            bottom: 9.0,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width((width - 24.0).max(120.0));
+            ui.set_max_width((width - 24.0).max(120.0));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&ev.title)
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::from_rgb(17, 24, 39)),
+                    );
+                    if highlighted {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Frame::none()
+                                .fill(Color32::from_rgb(37, 99, 235))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(Margin::symmetric(6.0, 1.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("NEW")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                        });
+                    }
+                });
+                let sub = if ev.subtitle.is_empty() {
+                    ev.when.clone()
+                } else {
+                    format!("{}  •  {}", ev.when, ev.subtitle)
+                };
+                ui.label(
+                    RichText::new(sub)
+                        .size(12.5)
+                        .color(Color32::from_rgb(75, 85, 99)),
+                );
+            });
+        });
+
+    let r = resp.response.rect;
+    let stripe_rect = Rect::from_min_max(
+        Pos2::new(r.left() + 4.0, r.top() + 8.0),
+        Pos2::new(r.left() + 8.0, r.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(stripe_rect, Rounding::same(2.0), stripe);
+
+    ui.interact(r, ui.id().with((&ev.title, &ev.when)), Sense::click())
+        .clicked()
+}
+
+fn light_pill_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    fg: Color32,
+    w: f32,
+    h: f32,
+) -> bool {
+    let btn = egui::Button::new(RichText::new(label).size(16.0).strong().color(fg))
+        .fill(fill)
+        .rounding(Rounding::same(12.0))
+        .min_size(Vec2::new(w, h));
+    ui.add(btn).clicked()
+}
+
+fn draw_editor_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    active: bool,
+    on_select: impl FnOnce(),
+) {
+    ui.label(
+        RichText::new(label)
+            .size(13.0)
+            .strong()
+            .color(if active {
+                Color32::from_rgb(37, 99, 235)
+            } else {
+                Color32::from_rgb(107, 114, 128)
+            }),
+    );
+    ui.add_space(3.0);
+    let resp = Frame::none()
+        .fill(if active {
+            Color32::from_rgb(239, 246, 255)
+        } else {
+            Color32::from_rgb(249, 250, 251)
+        })
+        .stroke(Stroke::new(
+            if active { 2.0_f32 } else { 1.0_f32 },
+            if active {
+                Color32::from_rgb(59, 130, 246)
+            } else {
+                Color32::from_rgb(209, 213, 219)
+            },
+        ))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(360.0));
+            let display = if active {
+                format!("{value}|")
+            } else if value.is_empty() {
+                "Tap to type...".to_owned()
+            } else {
+                value.to_owned()
+            };
+            ui.label(
+                RichText::new(display)
+                    .size(18.0)
+                    .color(if value.is_empty() && !active {
+                        Color32::from_rgb(156, 163, 175)
+                    } else {
+                        Color32::from_rgb(17, 24, 39)
+                    }),
+            );
+        });
+    if ui
+        .interact(resp.response.rect, ui.id().with(label), Sense::click())
+        .clicked()
+    {
+        on_select();
+    }
+}
+
+/// Compact touchscreen QWERTY keyboard for editing calendar events directly on the frame.
+fn draw_touch_keyboard(ui: &mut egui::Ui, target: &mut String, shift: &mut bool) {
+    let rows: [&[&str]; 4] = [
+        &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ":", "-"],
+        &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+        &["a", "s", "d", "f", "g", "h", "j", "k", "l", ","],
+        &["z", "x", "c", "v", "b", "n", "m", ".", "/"],
+    ];
+
+    Frame::none()
+        .fill(Color32::from_rgb(241, 245, 249))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(10.0, 10.0))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                for (r_idx, row) in rows.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if r_idx == 3 {
+                            let sh_fill = if *shift {
+                                Color32::from_rgb(59, 130, 246)
+                            } else {
+                                Color32::from_rgb(203, 213, 225)
+                            };
+                            let sh_fg = if *shift {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(15, 23, 42)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new("Shift").size(16.0).strong().color(sh_fg),
+                            )
+                            .fill(sh_fill)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(82.0, 44.0));
+                            if ui.add(btn).clicked() {
+                                *shift = !*shift;
+                            }
+                        }
+
+                        for &k in *row {
+                            let ch = if *shift {
+                                k.to_ascii_uppercase()
+                            } else {
+                                k.to_owned()
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(&ch)
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(15, 23, 42)),
+                            )
+                            .fill(Color32::WHITE)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(62.0, 44.0));
+                            if ui.add(btn).clicked() {
+                                target.push_str(&ch);
+                                if *shift {
+                                    *shift = false;
+                                }
+                            }
+                        }
+
+                        if r_idx == 3 {
+                            let bk = egui::Button::new(
+                                RichText::new("⌫")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(15, 23, 42)),
+                            )
+                            .fill(Color32::from_rgb(203, 213, 225))
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(82.0, 44.0));
+                            if ui.add(bk).clicked() {
+                                target.pop();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                // Bottom row: Space + Clear
+                ui.horizontal(|ui| {
+                    let sp = egui::Button::new(
+                        RichText::new("Space")
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::from_rgb(15, 23, 42)),
+                    )
+                    .fill(Color32::WHITE)
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(380.0, 42.0));
+                    if ui.add(sp).clicked() {
+                        target.push(' ');
+                    }
+                    ui.add_space(10.0);
+                    let clr = egui::Button::new(
+                        RichText::new("Clear")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(185, 28, 28)),
+                    )
+                    .fill(Color32::from_rgb(254, 226, 226))
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(90.0, 42.0));
+                    if ui.add(clr).clicked() {
+                        target.clear();
+                    }
+                });
+            });
+        });
+}

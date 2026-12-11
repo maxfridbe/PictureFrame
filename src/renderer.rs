@@ -1,0 +1,666 @@
+// Rust guideline compliant 2026-02-21
+
+//! OpenGL ES 2.0 renderer for Ken Burns move-fade slides, card-view horizontal swiping,
+//! and pixel-level background-inverting clock compositing.
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use glow::HasContext;
+use rand::Rng;
+
+use crate::config::{FitMode, MotionLevel};
+use crate::photos::{DecodedPhoto, PhotoDate};
+
+/// Width of the offscreen FBO used to render the background-inverting clock overlay.
+pub const CLOCK_FBO_W: u32 = 900;
+
+/// Height of the offscreen FBO used to render the background-inverting clock overlay.
+pub const CLOCK_FBO_H: u32 = 340;
+
+/// Dark gutter width in pixels separating adjacent photo cards during horizontal swipe.
+pub const CARD_GAP_PX: f32 = 24.0;
+
+/// Fullscreen quad vertex shader (GLES 2.0 / GLSL ES 1.00).
+const VERT_SRC: &str = r#"
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+uniform vec2 u_scale;
+uniform vec2 u_offset;
+
+void main() {
+    vec2 pos = a_pos * u_scale + u_offset;
+    gl_Position = vec4(pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"#;
+
+/// Textured quad fragment shader with uniform alpha for cross-fading.
+const FRAG_SRC: &str = r#"
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_alpha;
+
+void main() {
+    vec4 color = texture2D(u_tex, v_uv);
+    gl_FragColor = vec4(color.rgb, color.a * u_alpha);
+}
+"#;
+
+/// Vertex data for a unit fullscreen quad: (x, y, u, v) as a 4-vertex triangle strip.
+const QUAD_VERTS: [f32; 16] = [
+    -1.0, -1.0, 0.0, 1.0, // bottom-left
+    1.0, -1.0, 1.0, 1.0, // bottom-right
+    -1.0, 1.0, 0.0, 0.0, // top-left
+    1.0, 1.0, 1.0, 0.0, // top-right
+];
+
+/// Stride in bytes between consecutive vertices (4 floats).
+const VERT_STRIDE: i32 = 4 * std::mem::size_of::<f32>() as i32;
+
+/// Byte offset of UV coordinates within each vertex (after 2 floats).
+const UV_OFFSET: i32 = 2 * std::mem::size_of::<f32>() as i32;
+
+/// Randomized Ken Burns motion trajectory for a single slide.
+#[derive(Debug, Clone, Copy)]
+pub struct SlideMotion {
+    /// Starting zoom multiplier (>= 1.0).
+    pub zoom_start: f32,
+    /// Ending zoom multiplier (>= 1.0).
+    pub zoom_end: f32,
+    /// Starting normalized pan offset (x, y) in NDC-like units.
+    pub pan_start: [f32; 2],
+    /// Ending normalized pan offset (x, y).
+    pub pan_end: [f32; 2],
+}
+
+impl SlideMotion {
+    /// Generates a smooth randomized pan-and-zoom trajectory for the given motion level.
+    pub fn random(level: MotionLevel) -> Self {
+        let zoom_delta = level.zoom_delta();
+        let pan = level.pan_amount();
+        if zoom_delta == 0.0 {
+            return Self {
+                zoom_start: 1.0,
+                zoom_end: 1.0,
+                pan_start: [0.0, 0.0],
+                pan_end: [0.0, 0.0],
+            };
+        }
+        let mut rng = rand::thread_rng();
+        let zoom_in: bool = rng.r#gen();
+        let base_zoom = 1.0 + pan * 1.4;
+        let (zoom_start, zoom_end) = if zoom_in {
+            (base_zoom, base_zoom + zoom_delta)
+        } else {
+            (base_zoom + zoom_delta, base_zoom)
+        };
+        let dx = rng.gen_range(-pan..=pan);
+        let dy = rng.gen_range(-pan..=pan);
+        Self {
+            zoom_start,
+            zoom_end,
+            pan_start: [-dx, -dy],
+            pan_end: [dx, dy],
+        }
+    }
+}
+
+/// GPU-resident photo texture and EXIF metadata for an active slide.
+pub struct Slide {
+    /// OpenGL texture handle.
+    pub texture: glow::Texture,
+    /// Source image display name.
+    pub name: String,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+    /// Capture date from EXIF (or filename/mtime fallback).
+    pub taken_date: Option<PhotoDate>,
+    /// Optional camera model from EXIF.
+    pub camera_model: Option<String>,
+    /// Ken Burns motion parameters.
+    pub motion: SlideMotion,
+    /// Elapsed playback seconds since this slide became visible.
+    pub elapsed: f32,
+}
+
+impl Slide {
+    /// Uploads a decoded RGBA photo to an OpenGL ES 2.0 texture.
+    pub fn from_decoded(
+        gl: &glow::Context,
+        photo: DecodedPhoto,
+        motion_level: MotionLevel,
+    ) -> Result<Self> {
+        // SAFETY: `gl` is bound to a current EGL/GLES2 context on this thread, and
+        // `photo.rgba` contains `photo.width * photo.height * 4` RGBA8 bytes.
+        let texture = unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("glCreateTexture failed: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                photo.width as i32,
+                photo.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(&photo.rgba),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            tex
+        };
+
+        Ok(Self {
+            texture,
+            name: photo.name,
+            width: photo.width,
+            height: photo.height,
+            taken_date: photo.taken_date,
+            camera_model: photo.camera_model,
+            motion: SlideMotion::random(motion_level),
+            elapsed: 0.0,
+        })
+    }
+
+    /// Releases the underlying OpenGL texture handle.
+    pub fn destroy(self, gl: &glow::Context) {
+        // SAFETY: `gl` is the current context that owns `self.texture`.
+        unsafe {
+            gl.delete_texture(self.texture);
+        }
+    }
+}
+
+/// GLES 2.0 renderer for fullscreen photo slides, card-view swiping, and inverted clock FBO.
+pub struct SlideRenderer {
+    gl: Arc<glow::Context>,
+    program: glow::Program,
+    vbo: glow::Buffer,
+    a_pos: u32,
+    a_uv: u32,
+    u_scale: Option<glow::UniformLocation>,
+    u_offset: Option<glow::UniformLocation>,
+    u_tex: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    clock_fbo: glow::Framebuffer,
+    clock_tex: glow::Texture,
+}
+
+impl SlideRenderer {
+    /// Compiles shaders, allocates the static fullscreen quad VBO, and creates the clock FBO.
+    pub fn new(gl: Arc<glow::Context>) -> Result<Self> {
+        // SAFETY: `gl` is bound to a current GLES 2.0 context on this thread.
+        unsafe {
+            let program = compile_program(&gl, VERT_SRC, FRAG_SRC)?;
+            let vbo = gl
+                .create_buffer()
+                .map_err(|e| anyhow::anyhow!("glCreateBuffer failed: {e}"))?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let bytes: &[u8] = std::slice::from_raw_parts(
+                QUAD_VERTS.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&QUAD_VERTS),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+            let a_pos = gl
+                .get_attrib_location(program, "a_pos")
+                .ok_or_else(|| anyhow::anyhow!("missing shader attribute a_pos"))?;
+            let a_uv = gl
+                .get_attrib_location(program, "a_uv")
+                .ok_or_else(|| anyhow::anyhow!("missing shader attribute a_uv"))?;
+            let u_scale = gl.get_uniform_location(program, "u_scale");
+            let u_offset = gl.get_uniform_location(program, "u_offset");
+            let u_tex = gl.get_uniform_location(program, "u_tex");
+            let u_alpha = gl.get_uniform_location(program, "u_alpha");
+
+            // Create offscreen FBO + RGBA8 texture for pixel-inverting clock text.
+            let clock_tex = gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("glCreateTexture(clock) failed: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(clock_tex));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                CLOCK_FBO_W as i32,
+                CLOCK_FBO_H as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                None,
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            let clock_fbo = gl
+                .create_framebuffer()
+                .map_err(|e| anyhow::anyhow!("glCreateFramebuffer failed: {e}"))?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(clock_fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(clock_tex),
+                0,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+
+            Ok(Self {
+                gl,
+                program,
+                vbo,
+                a_pos,
+                a_uv,
+                u_scale,
+                u_offset,
+                u_tex,
+                u_alpha,
+                clock_fbo,
+                clock_tex,
+            })
+        }
+    }
+
+    /// Clears the screen to black and draws the outgoing/current slides with alpha blending.
+    pub fn draw(
+        &self,
+        screen_w: i32,
+        screen_h: i32,
+        outgoing: Option<&Slide>,
+        current: Option<&Slide>,
+        fade_alpha: f32,
+        total_slide_secs: f32,
+        fit_mode: FitMode,
+    ) {
+        // SAFETY: `self.gl` is bound to a current GLES 2.0 context on this thread.
+        unsafe {
+            self.begin_slide_pass(screen_w, screen_h);
+
+            if let Some(prev) = outgoing {
+                let out_alpha = 1.0 - smoothstep(fade_alpha);
+                if out_alpha > 0.001 {
+                    self.draw_slide(
+                        prev,
+                        screen_w,
+                        screen_h,
+                        out_alpha,
+                        0.0,
+                        total_slide_secs,
+                        fit_mode,
+                    );
+                }
+            }
+            if let Some(curr) = current {
+                let in_alpha = if outgoing.is_some() {
+                    smoothstep(fade_alpha)
+                } else {
+                    1.0
+                };
+                self.draw_slide(
+                    curr,
+                    screen_w,
+                    screen_h,
+                    in_alpha,
+                    0.0,
+                    total_slide_secs,
+                    fit_mode,
+                );
+            }
+
+            self.end_slide_pass();
+        }
+    }
+
+    /// Draws the current slide and adjacent prev/next slides side by side like a card carousel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_carousel(
+        &self,
+        screen_w: i32,
+        screen_h: i32,
+        prev: Option<&Slide>,
+        current: Option<&Slide>,
+        next: Option<&Slide>,
+        offset_px: f32,
+        total_slide_secs: f32,
+        fit_mode: FitMode,
+    ) {
+        let gl = &self.gl;
+        let sw = screen_w.max(1) as f32;
+        let stride_px = sw + CARD_GAP_PX;
+
+        // SAFETY: `gl` is bound to a current GLES 2.0 context on this thread.
+        unsafe {
+            self.begin_slide_pass(screen_w, screen_h);
+            gl.enable(glow::SCISSOR_TEST);
+
+            let slots: [(Option<&Slide>, f32); 3] = [
+                (prev, offset_px - stride_px),
+                (current, offset_px),
+                (next, offset_px + stride_px),
+            ];
+
+            for (maybe_slide, card_x_px) in slots {
+                let Some(slide) = maybe_slide else {
+                    continue;
+                };
+                let left = card_x_px.round() as i32;
+                let right = (card_x_px + sw).round() as i32;
+                let clip_l = left.clamp(0, screen_w);
+                let clip_r = right.clamp(0, screen_w);
+                if clip_r <= clip_l {
+                    continue;
+                }
+                gl.scissor(clip_l, 0, clip_r - clip_l, screen_h);
+                let shift_ndc = (card_x_px / sw) * 2.0;
+                self.draw_slide(
+                    slide,
+                    screen_w,
+                    screen_h,
+                    1.0,
+                    shift_ndc,
+                    total_slide_secs,
+                    fit_mode,
+                );
+            }
+
+            gl.disable(glow::SCISSOR_TEST);
+            self.end_slide_pass();
+        }
+    }
+
+    /// Binds the offscreen clock FBO and clears it to transparent black.
+    pub fn begin_clock_fbo(&self) {
+        let gl = &self.gl;
+        // SAFETY: `gl` is current and `self.clock_fbo` is a valid FBO.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.clock_fbo));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.viewport(0, 0, CLOCK_FBO_W as i32, CLOCK_FBO_H as i32);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+    }
+
+    /// Unbinds the clock FBO and composites it onto the screen with background-inverting blend.
+    pub fn composite_clock_inverted(
+        &self,
+        screen_w: i32,
+        screen_h: i32,
+        origin_x: f32,
+        origin_y: f32,
+    ) {
+        let gl = &self.gl;
+        let sw = screen_w.max(1) as f32;
+        let sh = screen_h.max(1) as f32;
+        let fw = CLOCK_FBO_W as f32;
+        let fh = CLOCK_FBO_H as f32;
+
+        // Convert screen-pixel rect [origin_x..origin_x+fw, origin_y..origin_y+fh] to NDC.
+        let x0 = (origin_x / sw) * 2.0 - 1.0;
+        let x1 = ((origin_x + fw) / sw) * 2.0 - 1.0;
+        let y_top = 1.0 - (origin_y / sh) * 2.0;
+        let y_bot = 1.0 - ((origin_y + fh) / sh) * 2.0;
+
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y_top + y_bot) * 0.5;
+        let hx = (x1 - x0) * 0.5;
+        let hy = (y_top - y_bot) * 0.5;
+
+        // SAFETY: `gl` is current and `self.clock_tex` / `self.program` / `self.vbo` are valid.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.enable(glow::BLEND);
+            // Pixel-level background inversion: white FBO glyphs invert dst RGB (`1 - dst`).
+            gl.blend_func(glow::ONE_MINUS_DST_COLOR, glow::ONE_MINUS_SRC_ALPHA);
+
+            gl.use_program(Some(self.program));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.enable_vertex_attrib_array(self.a_pos);
+            gl.vertex_attrib_pointer_f32(self.a_pos, 2, glow::FLOAT, false, VERT_STRIDE, 0);
+            gl.enable_vertex_attrib_array(self.a_uv);
+            gl.vertex_attrib_pointer_f32(self.a_uv, 2, glow::FLOAT, false, VERT_STRIDE, UV_OFFSET);
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_i32(self.u_tex.as_ref(), 0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.clock_tex));
+            // Negative `sy` maps FBO top (v=1) to screen rect top (`y_top`).
+            gl.uniform_2_f32(self.u_scale.as_ref(), hx, -hy);
+            gl.uniform_2_f32(self.u_offset.as_ref(), cx, cy);
+            gl.uniform_1_f32(self.u_alpha.as_ref(), 1.0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+            gl.disable_vertex_attrib_array(self.a_pos);
+            gl.disable_vertex_attrib_array(self.a_uv);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.use_program(None);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+    }
+
+    /// Sets common GL state and binds shader/VBO for drawing slide quads.
+    ///
+    /// # Safety
+    /// Must be called with a current GLES 2.0 context.
+    unsafe fn begin_slide_pass(&self, screen_w: i32, screen_h: i32) {
+        let gl = &self.gl;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+            gl.use_program(Some(self.program));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.enable_vertex_attrib_array(self.a_pos);
+            gl.vertex_attrib_pointer_f32(self.a_pos, 2, glow::FLOAT, false, VERT_STRIDE, 0);
+            gl.enable_vertex_attrib_array(self.a_uv);
+            gl.vertex_attrib_pointer_f32(self.a_uv, 2, glow::FLOAT, false, VERT_STRIDE, UV_OFFSET);
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_i32(self.u_tex.as_ref(), 0);
+        }
+    }
+
+    /// Unbinds slide shader/VBO state after drawing quads.
+    ///
+    /// # Safety
+    /// Must be called with a current GLES 2.0 context.
+    unsafe fn end_slide_pass(&self) {
+        let gl = &self.gl;
+        unsafe {
+            gl.disable_vertex_attrib_array(self.a_pos);
+            gl.disable_vertex_attrib_array(self.a_uv);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.use_program(None);
+        }
+    }
+
+    /// Renders a single slide quad with aspect-preserving scaling, Ken Burns motion, and optional X shift.
+    ///
+    /// # Safety
+    /// Caller must have `self.program` and `self.vbo` bound on the current GLES 2.0 context.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_slide(
+        &self,
+        slide: &Slide,
+        screen_w: i32,
+        screen_h: i32,
+        alpha: f32,
+        shift_ndc_x: f32,
+        total_slide_secs: f32,
+        fit_mode: FitMode,
+    ) {
+        let gl = &self.gl;
+        let t = (slide.elapsed / total_slide_secs.max(1.0)).clamp(0.0, 1.0);
+        let zoom = lerp(slide.motion.zoom_start, slide.motion.zoom_end, t);
+        let pan_x = lerp(slide.motion.pan_start[0], slide.motion.pan_end[0], t);
+        let pan_y = lerp(slide.motion.pan_start[1], slide.motion.pan_end[1], t);
+
+        let img_aspect = slide.width as f32 / slide.height.max(1) as f32;
+        let scr_aspect = screen_w.max(1) as f32 / screen_h.max(1) as f32;
+
+        let (base_sx, base_sy) = match fit_mode {
+            FitMode::Cover => {
+                if img_aspect > scr_aspect {
+                    (img_aspect / scr_aspect, 1.0)
+                } else {
+                    (1.0, scr_aspect / img_aspect)
+                }
+            }
+            FitMode::Contain => {
+                if img_aspect > scr_aspect {
+                    (1.0, scr_aspect / img_aspect)
+                } else {
+                    (img_aspect / scr_aspect, 1.0)
+                }
+            }
+        };
+
+        let sx = base_sx * zoom;
+        let sy = base_sy * zoom;
+        // Clamp pan so cover mode never reveals black edges.
+        let max_pan_x = (sx - 1.0).max(0.0);
+        let max_pan_y = (sy - 1.0).max(0.0);
+        let ox = pan_x.clamp(-max_pan_x, max_pan_x) + shift_ndc_x;
+        let oy = pan_y.clamp(-max_pan_y, max_pan_y);
+
+        // SAFETY: Program and VBO are guaranteed bound by caller precondition.
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(slide.texture));
+            gl.uniform_2_f32(self.u_scale.as_ref(), sx, sy);
+            gl.uniform_2_f32(self.u_offset.as_ref(), ox, oy);
+            gl.uniform_1_f32(self.u_alpha.as_ref(), alpha);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+}
+
+impl Drop for SlideRenderer {
+    fn drop(&mut self) {
+        // SAFETY: `self.gl` owns these GPU resources.
+        unsafe {
+            self.gl.delete_framebuffer(self.clock_fbo);
+            self.gl.delete_texture(self.clock_tex);
+            self.gl.delete_buffer(self.vbo);
+            self.gl.delete_program(self.program);
+        }
+    }
+}
+
+/// Compiles and links a GLES 2.0 vertex + fragment shader program.
+///
+/// # Safety
+/// Must be called with a current GLES 2.0 context.
+unsafe fn compile_program(
+    gl: &glow::Context,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<glow::Program> {
+    unsafe {
+        let vs = compile_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+        let program = gl
+            .create_program()
+            .map_err(|e| anyhow::anyhow!("glCreateProgram failed: {e}"))?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            bail!("shader link error: {log}");
+        }
+        Ok(program)
+    }
+}
+
+/// Compiles a single GLES 2.0 shader stage.
+///
+/// # Safety
+/// Must be called with a current GLES 2.0 context.
+unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader> {
+    unsafe {
+        let shader = gl
+            .create_shader(kind)
+            .map_err(|e| anyhow::anyhow!("glCreateShader failed: {e}"))?;
+        gl.shader_source(shader, src);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            bail!("shader compile error: {log}");
+        }
+        Ok(shader)
+    }
+}
+
+/// Linear interpolation between `a` and `b`.
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Cubic Hermite smoothstep easing over `[0.0, 1.0]`.
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}

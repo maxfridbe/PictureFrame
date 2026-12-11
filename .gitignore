@@ -1,0 +1,7 @@
+/target
+/crates/*/target
+**/*.rs.bk
+*.apk
+*.keystore
+*.jks
+.DS_Store

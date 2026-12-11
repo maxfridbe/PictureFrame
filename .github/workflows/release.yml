@@ -1,0 +1,119 @@
+name: Build & Release Android APKs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute YY.MMDD.## version
+        id: ver
+        run: |
+          YY=$(date -u +%y)
+          MMDD=$(date -u +%m%d)
+          PREFIX="${YY}.${MMDD}"
+          LAST=$(git tag -l "${PREFIX}.*" | sort -V | tail -n 1)
+          if [ -z "$LAST" ]; then
+            SEQ="01"
+          else
+            NUM=$(echo "$LAST" | awk -F. '{print $3}')
+            SEQ=$(printf "%02d" $((10#$NUM + 1)))
+          fi
+          VERSION="${PREFIX}.${SEQ}"
+          VCODE="${YY}${MMDD}${SEQ}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "vcode=${VCODE}" >> "$GITHUB_OUTPUT"
+          echo "Building PictureFrame version ${VERSION} (versionCode ${VCODE})"
+
+      - name: Inject version into Cargo.toml
+        run: |
+          sed -i "s/^version_code = .*/version_code = ${{ steps.ver.outputs.vcode }}/" Cargo.toml
+          sed -i "s/^version_name = .*/version_name = \"${{ steps.ver.outputs.version }}\"/" Cargo.toml
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android
+
+      - name: Cache Cargo registry & cargo-apk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-apk
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-apk-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-apk-
+
+      - name: Install cargo-apk
+        run: |
+          if ! command -v cargo-apk >/dev/null 2>&1; then
+            cargo install cargo-apk --locked
+          fi
+
+      - name: Prepare Android SDK, NDK, and signing keystore
+        id: android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          NDK_DIR=$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_DIR" ]; then
+            NDK_DIR="${ANDROID_NDK_HOME}"
+          fi
+          BT_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* 2>/dev/null | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=${BT_DIR}" >> "$GITHUB_ENV"
+          echo "NDK: ${NDK_DIR}"
+          echo "Build tools: ${BT_DIR}"
+
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/release.keystore
+          else
+            keytool -genkey -v -keystore /tmp/release.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=PictureFrame,O=Android,C=US"
+          fi
+
+      - name: Build ARMv7 APK (armv7-linux-androideabi)
+        run: |
+          cargo apk build --release --target armv7-linux-androideabi
+          cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks /tmp/release.keystore \
+            --ks-pass pass:android \
+            "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
+          "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
+
+      - name: Build ARMv8 APK (aarch64-linux-android)
+        run: |
+          cargo apk build --release --target aarch64-linux-android
+          cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks /tmp/release.keystore \
+            --ks-pass pass:android \
+            "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
+          "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: PictureFrame ${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk
+            PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk
