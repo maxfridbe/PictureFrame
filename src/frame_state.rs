@@ -1,0 +1,181 @@
+//! Shared per-frame state for the PictureFrame main loop.
+//!
+//! All loop-state locals that were previously declared inside `android_main`
+//! live here so the same state can be driven from native, Linux and web
+//! entry points. GL/EGL objects (`egl`, `display`, `surface`, `gl`, painters)
+//! stay platform-side and are NOT part of this struct.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::config::FrameConfig;
+use crate::net_services::ZipLookupResult;
+use crate::photos::{DecodeSlot, DecodedPhoto, PhotoQueue};
+use crate::radio::{AlarmRinger, RadioPlayer};
+use crate::renderer::Slide;
+use crate::ui::{HoldDetector, OverlayMode, SettingsUiState};
+use crate::widgets::WidgetState;
+
+/// Which slide swap to commit once a card-swipe animation finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwipeCommit {
+    None,
+    Next,
+    Prev,
+}
+
+/// Active card-carousel settle or spring-back animation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SwipeAnim {
+    pub start_px: f32,
+    pub target_px: f32,
+    pub elapsed: f32,
+    pub duration: f32,
+    pub commit: SwipeCommit,
+}
+
+impl SwipeAnim {
+    /// Returns the eased current horizontal card offset in pixels.
+    pub fn current_offset(&self) -> f32 {
+        let t = (self.elapsed / self.duration.max(0.01)).clamp(0.0, 1.0);
+        // Cubic ease-out for natural physical deceleration.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.start_px + (self.target_px - self.start_px) * eased
+    }
+
+    /// Returns whether the animation has reached its target.
+    pub fn is_done(&self) -> bool {
+        self.elapsed >= self.duration
+    }
+}
+
+/// All mutable state shared by the main frame loop.
+pub(crate) struct FrameState {
+    pub cfg: FrameConfig,
+    pub draft_cfg: FrameConfig,
+    pub egui_ctx: egui::Context,
+    pub clock_ctx: egui::Context,
+    pub queue: PhotoQueue,
+    pub widget_state: WidgetState,
+    pub net_services: crate::net_services::NetServices,
+    pub mdns: crate::mdns::MdnsBroadcaster,
+    pub web_server: crate::webserver::WebServer,
+    pub quickshare: crate::quickshare::QuickShareService,
+    pub radio: RadioPlayer,
+    pub alarm_ringer: AlarmRinger,
+
+    // 3-slot GPU slide carousel + cross-fade outgoing slide.
+    pub prev_slide: Option<Slide>,
+    pub current: Option<Slide>,
+    pub next_slide: Option<Slide>,
+    pub outgoing: Option<Slide>,
+
+    // Pending CPU-decoded buffers awaiting texture upload.
+    pub pending_prev: Option<DecodedPhoto>,
+    pub pending_curr: Option<DecodedPhoto>,
+    pub pending_next: Option<DecodedPhoto>,
+
+    pub fade_elapsed: f32,
+    pub swipe_anim: Option<SwipeAnim>,
+    pub need_curr_reload: bool,
+    pub paused: bool,
+    pub last_error: Option<String>,
+
+    pub overlay_mode: OverlayMode,
+    pub hold: HoldDetector,
+    pub ui_state: SettingsUiState,
+    pub zip_result_slot: Arc<Mutex<Option<ZipLookupResult>>>,
+    pub hud_toast: Option<(String, Instant)>,
+    pub raw_input: egui::RawInput,
+    pub prev_pinch_dist: Option<f32>,
+    pub should_quit: bool,
+
+    pub start_time: Instant,
+    pub last_tick: Instant,
+}
+
+impl FrameState {
+    /// Builds the shared frame state from the config directory.
+    pub fn new(config_dir: &PathBuf) -> Self {
+        let mut cfg = FrameConfig::load(config_dir);
+        let draft_cfg = cfg.clone();
+
+        let egui_ctx = egui::Context::default();
+        crate::install_nerd_font(&egui_ctx);
+        egui_ctx.tessellation_options_mut(|opts| {
+            opts.feathering = false;
+        });
+
+        // Dedicated egui context for the background-inverting clock FBO pass.
+        let clock_ctx = egui::Context::default();
+        crate::install_nerd_font(&clock_ctx);
+        clock_ctx.tessellation_options_mut(|opts| {
+            opts.feathering = false;
+        });
+
+        let mut queue = PhotoQueue::new(&cfg.photo_dir, config_dir, cfg.order, &cfg.hidden_photos);
+        queue.request_slot(DecodeSlot::Current);
+        let ui_state = SettingsUiState::new(&cfg.photo_dir, cfg.brightness);
+        let photo_dir = cfg.photo_dir.clone();
+        let quickshare_name = cfg.quickshare_name.clone();
+        let qs_enabled = cfg.quickshare_enabled;
+        let qs_auto_accept = cfg.quickshare_auto_accept;
+        let web_enabled = cfg.web_server_enabled;
+        let web_port = cfg.web_port;
+        let web_password = cfg.web_password.clone();
+        let authorized_users = cfg.authorized_users.clone();
+        let weather_lat = cfg.weather_lat;
+        let weather_lon = cfg.weather_lon;
+        let adb_debug = cfg.adb_debug_enabled;
+        let mdns_slug = cfg.mdns_slug();
+
+        Self {
+            cfg,
+            draft_cfg,
+            egui_ctx,
+            clock_ctx,
+            queue,
+            widget_state: WidgetState::new(&photo_dir),
+            net_services: crate::net_services::NetServices::start(weather_lat, weather_lon),
+            mdns: crate::mdns::MdnsBroadcaster::start(adb_debug, mdns_slug),
+            web_server: crate::webserver::WebServer::start(
+                web_enabled,
+                web_port,
+                photo_dir.clone(),
+                web_password.clone(),
+                authorized_users.clone(),
+            ),
+            quickshare: crate::quickshare::QuickShareService::start(
+                qs_enabled,
+                qs_auto_accept,
+                quickshare_name.clone(),
+                photo_dir.clone(),
+            ),
+            radio: RadioPlayer::new(),
+            alarm_ringer: AlarmRinger::default(),
+            prev_slide: None,
+            current: None,
+            next_slide: None,
+            outgoing: None,
+            pending_prev: None,
+            pending_curr: None,
+            pending_next: None,
+            fade_elapsed: 0.0,
+            swipe_anim: None,
+            need_curr_reload: false,
+            paused: false,
+            last_error: None,
+            overlay_mode: OverlayMode::Hidden,
+            hold: HoldDetector::default(),
+            ui_state,
+            zip_result_slot: Arc::new(Mutex::new(None)),
+            hud_toast: None,
+            raw_input: egui::RawInput::default(),
+            prev_pinch_dist: None,
+            should_quit: false,
+            start_time: Instant::now(),
+            last_tick: Instant::now(),
+        }
+    }
+}

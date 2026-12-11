@@ -5,6 +5,7 @@
 
 mod calendar_ui;
 mod config;
+mod frame_state;
 mod icons;
 mod mdns;
 mod net_services;
@@ -30,6 +31,7 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use khronos_egl as egl;
 
 use crate::config::{BootTheme, ClockStyle, DisplayMode, FrameConfig};
+use crate::frame_state::{SwipeAnim, SwipeCommit};
 use crate::net_services::{NetServices, ZipLookupResult};
 use crate::photos::{DecodeSlot, DecodedPhoto, PhotoQueue};
 use crate::radio::{AlarmRinger, RadioPlayer};
@@ -84,39 +86,6 @@ fn alog(msg: &str) {
 #[cfg(not(target_os = "android"))]
 fn alog(msg: &str) {
     eprintln!("[FrameViewer] {msg}");
-}
-
-/// Which slide swap to commit once a card-swipe animation finishes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SwipeCommit {
-    None,
-    Next,
-    Prev,
-}
-
-/// Active card-carousel settle or spring-back animation.
-#[derive(Debug, Clone, Copy)]
-struct SwipeAnim {
-    start_px: f32,
-    target_px: f32,
-    elapsed: f32,
-    duration: f32,
-    commit: SwipeCommit,
-}
-
-impl SwipeAnim {
-    /// Returns the eased current horizontal card offset in pixels.
-    fn current_offset(&self) -> f32 {
-        let t = (self.elapsed / self.duration.max(0.01)).clamp(0.0, 1.0);
-        // Cubic ease-out for natural physical deceleration.
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.start_px + (self.target_px - self.start_px) * eased
-    }
-
-    /// Returns whether the animation has reached its target.
-    fn is_done(&self) -> bool {
-        self.elapsed >= self.duration
-    }
 }
 
 /// Minimal `log::Log` bridge forwarding crate logs into Android logcat.
@@ -299,39 +268,7 @@ pub fn android_main(app: AndroidApp) {
     // SAFETY: `libGLESv2.so` is a standard Android system library.
     let gles2_lib = unsafe { dlopen(c"libGLESv2.so".as_ptr(), RTLD_NOW) };
 
-    let egui_ctx = egui::Context::default();
-    install_nerd_font(&egui_ctx);
-    egui_ctx.tessellation_options_mut(|opts| {
-        opts.feathering = false;
-    });
-
-    // Dedicated egui context for the background-inverting clock FBO pass.
-    let clock_ctx = egui::Context::default();
-    install_nerd_font(&clock_ctx);
-    clock_ctx.tessellation_options_mut(|opts| {
-        opts.feathering = false;
-    });
-
-    let mut queue = PhotoQueue::new(&cfg.photo_dir, &config_dir, cfg.order, &cfg.hidden_photos);
-    queue.request_slot(DecodeSlot::Current);
-    let mut widget_state = WidgetState::new(&cfg.photo_dir);
-    let net_services = NetServices::start(cfg.weather_lat, cfg.weather_lon);
-    let mdns = mdns::MdnsBroadcaster::start(cfg.adb_debug_enabled, cfg.mdns_slug());
-    let web_server = webserver::WebServer::start(
-        cfg.web_server_enabled,
-        cfg.web_port,
-        cfg.photo_dir.clone(),
-        cfg.web_password.clone(),
-        cfg.authorized_users.clone(),
-    );
-    let quickshare = quickshare::QuickShareService::start(
-        cfg.quickshare_enabled,
-        cfg.quickshare_auto_accept,
-        cfg.quickshare_name.clone(),
-        cfg.photo_dir.clone(),
-    );
-    let mut radio = RadioPlayer::new();
-    let mut alarm_ringer = AlarmRinger::default();
+    let mut st = frame_state::FrameState::new(&config_dir);
 
     let mut surface: Option<egl::Surface> = None;
     let mut gl: Option<Arc<glow::Context>> = None;
@@ -342,35 +279,51 @@ pub fn android_main(app: AndroidApp) {
     let mut width: i32 = 1920;
     let mut height: i32 = 1080;
 
-    // 3-slot GPU slide carousel + cross-fade outgoing slide.
-    let mut prev_slide: Option<Slide> = None;
-    let mut current: Option<Slide> = None;
-    let mut next_slide: Option<Slide> = None;
-    let mut outgoing: Option<Slide> = None;
+    // Kept across iterations so the post-loop cleanup below can destroy GPU
+    // textures even when the loop ends via break (UiAction::Quit).
+    let mut exit_outgoing: Option<Slide> = None;
+    let mut exit_prev: Option<Slide> = None;
+    let mut exit_curr: Option<Slide> = None;
+    let mut exit_next: Option<Slide> = None;
 
-    // Pending CPU-decoded buffers awaiting active EGL surface for texture upload.
-    let mut pending_prev: Option<DecodedPhoto> = None;
-    let mut pending_curr: Option<DecodedPhoto> = None;
-    let mut pending_next: Option<DecodedPhoto> = None;
-
-    let mut fade_elapsed: f32 = 0.0;
-    let mut swipe_anim: Option<SwipeAnim> = None;
-    let mut need_curr_reload = false;
-    let mut paused = false;
-    let mut last_error: Option<String> = None;
-
-    let mut overlay_mode = OverlayMode::Hidden;
-    let mut hold = HoldDetector::default();
-    let mut ui_state = SettingsUiState::new(&cfg.photo_dir, cfg.brightness);
-    let zip_result_slot: Arc<std::sync::Mutex<Option<ZipLookupResult>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let mut hud_toast: Option<(String, Instant)> = None;
-    let mut raw_input = egui::RawInput::default();
-    let mut prev_pinch_dist: Option<f32> = None;
-    let mut should_quit = false;
-
-    let start_time = Instant::now();
-    let mut last_tick = Instant::now();
+    // Rebind the shared frame state into locals for the whole loop; GL/EGL
+    // objects (surface, gl, painters) stay platform-side and are used directly.
+    let frame_state::FrameState {
+        mut cfg,
+        mut draft_cfg,
+        egui_ctx,
+        clock_ctx,
+        mut queue,
+        mut widget_state,
+        net_services,
+        mdns,
+        web_server,
+        quickshare,
+        mut radio,
+        mut alarm_ringer,
+        mut prev_slide,
+        mut current,
+        mut next_slide,
+        mut outgoing,
+        mut pending_prev,
+        mut pending_curr,
+        mut pending_next,
+        mut fade_elapsed,
+        mut swipe_anim,
+        mut need_curr_reload,
+        mut paused,
+        mut last_error,
+        mut overlay_mode,
+        mut hold,
+        mut ui_state,
+        zip_result_slot,
+        mut hud_toast,
+        mut raw_input,
+        mut prev_pinch_dist,
+        start_time,
+        mut should_quit,
+        mut last_tick,
+    } = st;
 
     while !should_quit {
         let now = Instant::now();
@@ -1518,7 +1471,7 @@ pub fn android_main(app: AndroidApp) {
                     radio.stop();
                     alarm_ringer.stop();
                     cfg.save(&config_dir);
-                    should_quit = true;
+                    break;
                 }
             }
         }
@@ -1527,22 +1480,28 @@ pub fn android_main(app: AndroidApp) {
         if elapsed_frame < FRAME_INTERVAL {
             std::thread::sleep(FRAME_INTERVAL - elapsed_frame);
         }
+
+        // Hand the slide slots to the post-loop cleanup bindings.
+        exit_outgoing = outgoing.take();
+        exit_prev = prev_slide.take();
+        exit_curr = current.take();
+        exit_next = next_slide.take();
     }
 
     alog("FrameViewer exiting cleanly");
     set_launcher_overlay_visible(true);
     if surface.is_some() {
         if let Some(g) = gl.as_ref() {
-            if let Some(s) = outgoing.take() {
+            if let Some(s) = exit_outgoing.take() {
                 s.destroy(g);
             }
-            if let Some(s) = prev_slide.take() {
+            if let Some(s) = exit_prev.take() {
                 s.destroy(g);
             }
-            if let Some(s) = current.take() {
+            if let Some(s) = exit_curr.take() {
                 s.destroy(g);
             }
-            if let Some(s) = next_slide.take() {
+            if let Some(s) = exit_next.take() {
                 s.destroy(g);
             }
         }
