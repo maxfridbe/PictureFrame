@@ -95,20 +95,12 @@ jobs:
         run: |
           cargo apk build --release --target armv7-linux-androideabi
           cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
-          "${BUILD_TOOLS}/apksigner" sign \
-            --ks /tmp/release.keystore \
-            --ks-pass pass:android \
-            "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
           "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
 
       - name: Build ARMv8 APK (aarch64-linux-android)
         run: |
           cargo apk build --release --target aarch64-linux-android
           cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
-          "${BUILD_TOOLS}/apksigner" sign \
-            --ks /tmp/release.keystore \
-            --ks-pass pass:android \
-            "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
           "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
 
       - name: Create GitHub Release

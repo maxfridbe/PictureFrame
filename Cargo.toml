@@ -86,3 +86,7 @@ theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen"
 [package.metadata.android.application.activity]
 orientation = "sensorLandscape"
 config_changes = "orientation|keyboardHidden|screenSize|smallestScreenSize|density|keyboard|navigation|screenLayout|uiMode"
+
+[package.metadata.android.signing.release]
+path = "/tmp/release.keystore"
+keystore_password = "android"
