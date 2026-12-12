@@ -697,8 +697,194 @@ pub fn draw_calendar_fullscreen(
                         if let Some(ed) = open_editor_for {
                             state.editor = Some(ed);
                         }
-                    } else if view != CalView::Week {
-                        // Month/Year bodies land in later steps.
+                    } else if view == CalView::Month {
+                        // --- Month view: 7x6 grid of the focused month ---
+                        let month_start_date = cal_dates::month_start(focus);
+                        let leading = cal_dates::weekday_mon0(month_start_date) as usize;
+                        let n_days =
+                            cal_dates::days_in_month(focus.year(), focus.month()) as usize;
+
+                        // Bucket event indices by day-of-month within the focused month.
+                        let mut day_events: Vec<Vec<usize>> = vec![Vec::new(); 31];
+                        for (idx, ev) in events.iter().enumerate() {
+                            if let Some((d, _)) = parse_event_datetime(&ev.when, now_local)
+                                && d.year() == focus.year()
+                                && d.month() == focus.month()
+                            {
+                                day_events[(d.day() - 1) as usize].push(idx);
+                            }
+                        }
+
+                        let avail = ui.available_size();
+                        let gap = 10.0_f32;
+                        let cell_w = ((avail.x - gap * 6.0) / 7.0).max(120.0);
+                        let cell_h = ((avail.y - 34.0 - gap * 5.0) / 6.0).max(64.0);
+
+                        // Weekday header (Monday first).
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0..7 {
+                                ui.allocate_ui(Vec2::new(cell_w, 30.0), |ui| {
+                                    ui.set_width(cell_w);
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                                                    [col],
+                                            )
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(107, 114, 128)),
+                                        );
+                                    });
+                                });
+                            }
+                        });
+
+                        // Pending day tapped inside a cell (applied after the grid draws).
+                        let mut pending_day: Option<NaiveDate> = None;
+
+                        for row in 0..6 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col in 0..7 {
+                                    let offset = row * 7 + col;
+                                    let day_num = offset as i32 + 1 - leading as i32;
+                                    if day_num < 1 || day_num > n_days as i32 {
+                                        // Out-of-month padding cell.
+                                        Frame::none()
+                                            .fill(Color32::from_rgb(240, 243, 247))
+                                            .rounding(Rounding::same(14.0))
+                                            .show(ui, |ui| {
+                                                ui.set_min_size(Vec2::new(cell_w, cell_h));
+                                                ui.set_max_size(Vec2::new(cell_w, cell_h));
+                                            });
+                                        continue;
+                                    }
+                                    let day = day_num as usize;
+                                    let day_date =
+                                        month_start_date + ChronoDuration::days(day as i64 - 1);
+                                    let is_today = day_date == today;
+                                    let ev_indices = day_events[day - 1].clone();
+
+                                    Frame::none()
+                                        .fill(Color32::WHITE)
+                                        .stroke(Stroke::new(
+                                            if is_today { 2.0_f32 } else { 1.0_f32 },
+                                            if is_today {
+                                                Color32::from_rgb(59, 130, 246)
+                                            } else {
+                                                Color32::from_rgb(226, 232, 240)
+                                            },
+                                        ))
+                                        .rounding(Rounding::same(14.0))
+                                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                                        .show(ui, |ui| {
+                                            let (cell_rect, resp) = ui.allocate_at_least(
+                                                Vec2::new(cell_w - 20.0, cell_h - 16.0),
+                                                Sense::click(),
+                                            );
+                                            ui.allocate_ui_at_rect(cell_rect, |ui| {
+                                                ui.vertical(|ui| {
+                                                    // Day number (today gets the blue pill).
+                                                    ui.horizontal(|ui| {
+                                                        if is_today {
+                                                            Frame::none()
+                                                                .fill(Color32::from_rgb(
+                                                                    59, 130, 246,
+                                                                ))
+                                                                .rounding(Rounding::same(13.0))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    7.0, 1.0,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{}",
+                                                                            day
+                                                                        ))
+                                                                        .size(15.0)
+                                                                        .strong()
+                                                                        .color(Color32::WHITE),
+                                                                    );
+                                                                });
+                                                        } else {
+                                                            ui.label(
+                                                                RichText::new(format!("{}", day))
+                                                                    .size(16.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        55, 65, 81,
+                                                                    )),
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.add_space(4.0);
+                                                    // Up to 3 event dots + titles.
+                                                    for &ev_idx in ev_indices.iter().take(3) {
+                                                        let ev = &events[ev_idx];
+                                                        let (fill, _) = EVENT_PALETTE
+                                                            [ev_idx % EVENT_PALETTE.len()];
+                                                        ui.horizontal(|ui| {
+                                                            let (dot_rect, _) = ui
+                                                                .allocate_exact_size(
+                                                                    Vec2::splat(9.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                            ui.painter().circle_filled(
+                                                                dot_rect.center(),
+                                                                4.5,
+                                                                fill,
+                                                            );
+                                                            ui.add_space(4.0);
+                                                            let title = ev.title.trim();
+                                                            let shown = if title.chars().count()
+                                                                > 14
+                                                            {
+                                                                format!(
+                                                                    "{}…",
+                                                                    title.chars().take(13).collect::<String>()
+                                                                )
+                                                            } else {
+                                                                title.to_owned()
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(shown)
+                                                                    .size(10.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        75, 85, 99,
+                                                                    )),
+                                                            );
+                                                        });
+                                                    }
+                                                    if ev_indices.len() > 3 {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "+{} more",
+                                                                ev_indices.len() - 3
+                                                            ))
+                                                            .size(9.0)
+                                                            .color(Color32::from_rgb(
+                                                                156, 163, 175,
+                                                            )),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            if resp.clicked() {
+                                                pending_day = Some(day_date);
+                                            }
+                                        });
+                                }
+                            });
+                        }
+
+                        if let Some(d) = pending_day {
+                            state.focus = Some(d);
+                            state.view = CalView::Day;
+                        }
+                    } else if view == CalView::Year {
+                        // Year view body lands in a later step.
                         ui.vertical_centered(|ui| {
                             ui.add_space(120.0);
                             ui.label(
