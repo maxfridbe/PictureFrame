@@ -13,6 +13,29 @@
 
 use crate::ui::GestureEvent;
 
+/// Web-only UI scale factor. On wasm the layout is a fixed-pixel design built
+/// for 1280x720; on smaller canvases the whole egui UI is scaled down via
+/// `pixels_per_point` (`min(1, h/720, w/1280)`) and pointer coordinates must
+/// be divided by the same factor so hit-testing lines up. Always 1.0 on
+/// Android and Linux (their paths never call this).
+#[cfg(target_arch = "wasm32")]
+pub fn web_ui_scale(canvas_w: i32, canvas_h: i32) -> f32 {
+    if canvas_w <= 0 || canvas_h <= 0 {
+        return 1.0;
+    }
+    (canvas_h as f32 / 720.0)
+        .min(canvas_w as f32 / 1280.0)
+        .clamp(0.1, 1.0)
+}
+
+/// Web-only pointer coordinate scaling (see `web_ui_scale`). Native callers
+/// never scale; only the web event handlers call this.
+#[cfg(target_arch = "wasm32")]
+pub fn web_scale_pointer(x: f32, y: f32, canvas_w: i32, canvas_h: i32) -> (f32, f32) {
+    let scale = web_ui_scale(canvas_w, canvas_h);
+    (x / scale, y / scale)
+}
+
 /// Single-pointer event phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPhase {

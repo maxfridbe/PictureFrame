@@ -15,6 +15,10 @@ use crate::icons;
 use crate::net_services::NetSnapshot;
 use crate::quickshare::{ConversionStatus, PendingQuickShare};
 use crate::renderer::{CARD_GAP_PX, CLOCK_FBO_H, CLOCK_FBO_W};
+
+/// One-shot diagnostic flag (web builds only).
+#[cfg(target_arch = "wasm32")]
+static DIAG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use crate::ui::{GestureEvent, StatusSnapshot, UiAction, draw_overlay};
 use crate::webserver::PendingPair;
 use crate::widgets::{LEFT_MARGIN, WidgetAction, draw_inverted_clock, draw_styled_clock};
@@ -159,9 +163,24 @@ impl FrameState {
 
         if need_ui {
             self.raw_input.time = Some(self.start_time.elapsed().as_secs_f64());
+            // Web-only: on canvases smaller than the 1280x720 design size the
+            // whole egui UI is scaled via pixels_per_point (see pointer.rs);
+            // native ppp is 1.0, so Android/Linux behaviour is unchanged.
+            #[cfg(target_arch = "wasm32")]
+            let ppp = crate::pointer::web_ui_scale(width, height);
+            #[cfg(not(target_arch = "wasm32"))]
+            let ppp = 1.0_f32;
+            // One-time diagnostic (web): the layout sees width/height/ppp.
+            #[cfg(target_arch = "wasm32")]
+            if !DIAG_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
+                DIAG_LOGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                web_sys::console::error_1(
+                    &format!("pf: layout width={width} height={height} ppp={ppp:.3}").into(),
+                );
+            }
             self.raw_input.screen_rect = Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
-                egui::vec2(width as f32, height as f32),
+                egui::vec2(width as f32 / ppp, height as f32 / ppp),
             ));
             let curr_name = self
                 .current
@@ -199,6 +218,7 @@ impl FrameState {
             let quickshare_converting = inputs.quickshare_converting.as_ref();
             let dt = inputs.dt;
 
+            self.egui_ctx.set_pixels_per_point(ppp);
             let full_output = self.egui_ctx.run(self.raw_input.take(), |ctx| {
                 if show_clock && self.cfg.clock_style != crate::config::ClockStyle::Invert {
                     draw_styled_clock(
@@ -284,11 +304,13 @@ impl FrameState {
                 );
                 pointer_over_widget = ctx.is_pointer_over_area();
             });
+            // Vertices stay in design points (scale 1.0); the painter maps
+            // points -> pixels via `ppp` (u_screen_size = px / ppp).
             let primitives = self.egui_ctx.tessellate(full_output.shapes, 1.0);
             for (id, delta) in &full_output.textures_delta.set {
                 painter.set_texture(*id, delta);
             }
-            painter.paint_primitives([width as u32, height as u32], 1.0, &primitives);
+            painter.paint_primitives([width as u32, height as u32], ppp, &primitives);
             for id in &full_output.textures_delta.free {
                 painter.free_texture(*id);
             }
