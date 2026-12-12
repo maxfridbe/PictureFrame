@@ -167,34 +167,3 @@ pub static PENDING_PLAY_RADIO: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Settings screen on the first frame without a hold gesture.
 #[cfg(target_arch = "wasm32")]
 pub static PENDING_OPEN_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Test hook (wasm32 only): `&click=X;Y` (CSS pixels relative to the canvas)
-/// synthesizes one Down+Up pointer sequence on the first tick through the
-/// SAME scaling pipeline as the real mouse handlers, proving hit-testing is
-/// aligned at scaled sizes. Consumed once.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Copy)]
-pub enum ClickTarget {
-    /// CSS pixels relative to the canvas.
-    Css(f32, f32),
-    /// The timer "+1m" button (rect captured while drawing; design points).
-    TimerPlus1m,
-}
-
-/// Test hook: pending click target.
-#[cfg(target_arch = "wasm32")]
-pub static PENDING_CLICK: std::sync::Mutex<Option<ClickTarget>> = std::sync::Mutex::new(None);
-
-/// Test hook: set the pending click target.
-#[cfg(target_arch = "wasm32")]
-pub fn set_pending_click(target: ClickTarget) {
-    if let Ok(mut slot) = PENDING_CLICK.lock() {
-        *slot = Some(target);
-    }
-}
-
-/// Test hook: take the pending click target, if any.
-#[cfg(target_arch = "wasm32")]
-pub fn take_pending_click() -> Option<ClickTarget> {
-    PENDING_CLICK.lock().ok().and_then(|mut slot| slot.take())
-}

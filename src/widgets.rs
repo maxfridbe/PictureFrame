@@ -191,25 +191,9 @@ impl CountdownTimer {
         }
     }
 
-    /// Remaining seconds (read-only; web test diagnostics only).
-    #[cfg(target_arch = "wasm32")]
-    pub fn remaining_secs(&self) -> u64 {
-        self.end_at
-            .map(|end| end.saturating_duration_since(Instant::now()).as_secs())
-            .unwrap_or(0)
-    }
-
     /// Whether the timer has finished and is alerting.
     pub fn is_finished(&self) -> bool {
         self.finished
-    }
-}
-
-impl WidgetState {
-    /// Web test diagnostics: remaining timer seconds (read-only).
-    #[cfg(target_arch = "wasm32")]
-    pub fn timer_remaining(&self) -> u64 {
-        self.timer.remaining_secs()
     }
 }
 
@@ -2593,20 +2577,6 @@ fn glass_pill(ui: &mut egui::Ui, label: &str, size: f32) -> bool {
 }
 
 /// Small inline widget control button whose background illuminates with card touch proximity.
-/// Test hook (wasm32 only): the last drawn rect of the timer "+1m" button
-/// in egui design points, plus the screen width it was drawn on, so
-/// `?pf_test=click:timer_1m` can hit it exactly. The hook only accepts a
-/// capture whose screen width matches the current design size (the very
-/// first egui pass runs before screen_rect is set and is ignored).
-#[cfg(target_arch = "wasm32")]
-pub static TIMER_PLUS1M_RECT: std::sync::Mutex<Option<(Rect, f32)>> = std::sync::Mutex::new(None);
-
-/// Test hook (wasm32 only): how many widget frames have actually been drawn
-/// with a captured "+1m" rect. The click hook waits until this is > 0 so it
-/// never consumes a stale/default value.
-#[cfg(target_arch = "wasm32")]
-pub static TIMER_PLUS1M_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 fn mini_btn(ui: &mut egui::Ui, label: &str, reveal: f32) -> bool {
     let fill = scaled_fill(255, 255, 255, 42, reveal);
     let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(Color32::WHITE))
@@ -2614,16 +2584,7 @@ fn mini_btn(ui: &mut egui::Ui, label: &str, reveal: f32) -> bool {
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(8.0))
         .min_size(Vec2::new(48.0, 30.0));
-    let resp = ui.add(btn);
-    // Test hook: remember the "+1m" button rect for the click:timer_1m hook.
-    #[cfg(target_arch = "wasm32")]
-    if label == "+1m"
-        && let Ok(mut slot) = TIMER_PLUS1M_RECT.lock()
-    {
-        TIMER_PLUS1M_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *slot = Some((resp.rect, ui.ctx().screen_rect().width()));
-    }
-    resp.clicked()
+    ui.add(btn).clicked()
 }
 
 /// Draws a crisp Nerd Font weather icon matching the NWS `short_forecast` text.

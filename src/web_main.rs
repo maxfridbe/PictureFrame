@@ -185,17 +185,6 @@ fn maybe_test_hook(window: Window) {
         crate::web_photos::PENDING_PLAY_RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
         web_sys::console::error_1(&"pf: hook: play_radio requested".into());
     }
-    if let Some(coors) = tokens.iter().find_map(|t| t.strip_prefix("click:")) {
-        if coors == "timer_1m" {
-            crate::web_photos::set_pending_click(crate::web_photos::ClickTarget::TimerPlus1m);
-            web_sys::console::error_1(&"pf: hook: click timer_1m requested".into());
-        } else if let Some((xs, ys)) = coors.split_once(';')
-            && let (Ok(x), Ok(y)) = (xs.parse::<f32>(), ys.parse::<f32>())
-        {
-            crate::web_photos::set_pending_click(crate::web_photos::ClickTarget::Css(x, y));
-            web_sys::console::error_1(&format!("pf: hook: click {x},{y} requested").into());
-        }
-    }
     let Some(spec) = tokens.iter().find_map(|t| t.strip_prefix("import:")) else {
         return;
     };
@@ -369,7 +358,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         st.draft_cfg.transition_secs = 1.0;
     }
 
-    let mut app = WebApp {
+    let app = WebApp {
         st,
         gfx,
         canvas: canvas.clone(),
@@ -380,8 +369,9 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         _raf: None,
     };
 
-    // Mouse events -> on_pointer / on_scroll.
-    attach_mouse_listeners(&window, &canvas, &mut app.st);
+    // Mouse events -> on_pointer / on_scroll. The closures reach state via
+    // the shared APP handle (set below), so no `&mut app.st` is needed here.
+    attach_mouse_listeners(&window, &canvas);
 
     // Drive the frame loop with requestAnimationFrame.
     let app_ref = Rc::new(RefCell::new(app));
@@ -436,75 +426,6 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
     if crate::web_photos::PENDING_PLAY_RADIO.swap(false, std::sync::atomic::Ordering::Relaxed) {
         app.st.radio.play();
         web_sys::console::error_1(&"pf: radio play requested by hook".into());
-    }
-    // TEST HOOK: `&click=X;Y` (CSS px) or `&click:timer_1m` synthesizes one
-    // Down+Up through the same scaling pipeline as the real mouse handlers,
-    // proving hit-testing is aligned at scaled sizes. Consumed once.
-    if let Some(target) = crate::web_photos::take_pending_click() {
-        let (cw, ch) = (app.canvas.width() as f32, app.canvas.height() as f32);
-        let (design_x, design_y) = match target {
-            crate::web_photos::ClickTarget::TimerPlus1m => {
-                // Wait until at least one widget frame has been drawn with a
-                // captured "+1m" rect whose screen width matches the current
-                // design width; the very first egui pass runs before
-                // screen_rect is set and must be ignored.
-                let frames =
-                    crate::widgets::TIMER_PLUS1M_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-                let ppp = crate::pointer::web_ui_scale(cw as i32, ch as i32);
-                let design_w = cw / ppp;
-                let valid = crate::widgets::TIMER_PLUS1M_RECT
-                    .lock()
-                    .ok()
-                    .and_then(|slot| *slot)
-                    .filter(|(_, screen_w)| (*screen_w - design_w).abs() < 1.0);
-                match valid {
-                    Some((rect, _)) if frames > 0 => {
-                        web_sys::console::error_1(
-                            &format!(
-                                "pf: hook: timer_1m frames={frames} rect={rect:?} design_w={design_w:.0}"
-                            )
-                            .into(),
-                        );
-                        let center = rect.center();
-                        (center.x, center.y)
-                    }
-                    _ => {
-                        crate::web_photos::set_pending_click(target);
-                        (0.0, 0.0)
-                    }
-                }
-            }
-            crate::web_photos::ClickTarget::Css(cx, cy) => {
-                let dpr = web_sys::window().map(|w| w.device_pixel_ratio()).unwrap_or(1.0);
-                let css_w = web_sys::window()
-                    .and_then(|w| w.inner_width().ok())
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(cw as f64 / dpr) as f32;
-                let css_h = web_sys::window()
-                    .and_then(|w| w.inner_height().ok())
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(ch as f64 / dpr) as f32;
-                // CSS px -> canvas px -> design points (same as real handlers).
-                let x = cx / css_w * cw;
-                let y = cy / css_h * ch;
-                crate::pointer::web_scale_pointer(x, y, cw as i32, ch as i32)
-            }
-        };
-        if design_x != 0.0 || design_y != 0.0 {
-            web_sys::console::error_1(
-                &format!("pf: hook: click design={design_x:.0},{design_y:.0}").into(),
-            );
-            app.st.on_pointer(
-                PointerPhase::Down,
-                design_x,
-                design_y,
-                false,
-                cw as i32,
-            );
-            app.st.on_pointer(PointerPhase::Up, design_x, design_y, false, cw as i32);
-            let rem = app.st.widget_state.timer_remaining();
-            web_sys::console::error_1(&format!("pf: hook: timer remaining after click={rem}s").into());
-        }
     }
     if crate::web_photos::PENDING_OPEN_SETTINGS.swap(false, std::sync::atomic::Ordering::Relaxed) {
         app.st.draft_cfg = app.st.cfg.clone();
@@ -611,15 +532,20 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
         }
 }
 
-fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut FrameState) {
-    let st_ref = Rc::new(RefCell::new(st));
-
-    // Mouse down / up -> PointerPhase::Down / Up.
+fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
+    // The closures own a clone of the canvas element (the `canvas` local in
+    // `start()` is dropped when it returns, and these closures are
+    // `forget()`-ed). State is reached through the shared `APP` handle, NOT a
+    // `RefCell<&mut FrameState>`: `start()` moves `app` into `app_ref` right
+    // after this runs, so a `&mut` reference taken here would dangle (that is
+    // what panicked the real click in fa82f22). `try_borrow_mut` drops the
+    // event if the frame tick holds the borrow — it is re-delivered on the
+    // next mouse move.
     for (event_name, phase) in [
         ("mousedown", PointerPhase::Down),
         ("mouseup", PointerPhase::Up),
     ] {
-        let st_c = Rc::clone(&st_ref);
+        let canvas_c = canvas.clone();
         let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             let rect = match e.target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
@@ -631,16 +557,25 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut
             // testing lines up with the scaled UI (see pointer.rs).
             let css_w = rect.width().max(1.0) as f32;
             let css_h = rect.height().max(1.0) as f32;
-            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas.width() as f32;
-            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas.height() as f32;
-            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas.width() as i32, canvas.height() as i32);
-            let pending_pair = st_c.borrow().web_server.pending_pair();
-            let pending_quickshare = st_c.borrow().quickshare.pending();
-            let modal_open = st_c
-                .borrow()
-                .widget_state
-                .is_modal_open(pending_pair.is_some(), pending_quickshare.is_some());
-            st_c.borrow_mut().on_pointer(phase, x, y, modal_open, canvas.width() as i32);
+            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas_c.width() as f32;
+            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas_c.height() as f32;
+            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas_c.width() as i32, canvas_c.height() as i32);
+            APP.with(|app| {
+                let Some(app_rc) = app.borrow().clone() else {
+                    return;
+                };
+                let Ok(mut app) = app_rc.try_borrow_mut() else {
+                    return;
+                };
+                let pending_pair = app.st.web_server.pending_pair();
+                let pending_quickshare = app.st.quickshare.pending();
+                let modal_open = app.st.widget_state.is_modal_open(
+                    pending_pair.is_some(),
+                    pending_quickshare.is_some(),
+                );
+                app.st
+                    .on_pointer(phase, x, y, modal_open, canvas_c.width() as i32);
+            });
         }) as Box<dyn FnMut(web_sys::MouseEvent)>);
         let _ = canvas.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
         closure.forget();
@@ -648,7 +583,7 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut
 
     // Mouse move -> PointerPhase::Move.
     {
-        let st_c = Rc::clone(&st_ref);
+        let canvas_c = canvas.clone();
         let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             let rect = match e.target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
@@ -659,16 +594,30 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut
             // Web-only: CSS px -> canvas px -> egui design points (see pointer.rs).
             let css_w = rect.width().max(1.0) as f32;
             let css_h = rect.height().max(1.0) as f32;
-            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas.width() as f32;
-            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas.height() as f32;
-            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas.width() as i32, canvas.height() as i32);
-            let pending_pair = st_c.borrow().web_server.pending_pair();
-            let pending_quickshare = st_c.borrow().quickshare.pending();
-            let modal_open = st_c
-                .borrow()
-                .widget_state
-                .is_modal_open(pending_pair.is_some(), pending_quickshare.is_some());
-            st_c.borrow_mut().on_pointer(PointerPhase::Move, x, y, modal_open, canvas.width() as i32);
+            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas_c.width() as f32;
+            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas_c.height() as f32;
+            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas_c.width() as i32, canvas_c.height() as i32);
+            APP.with(|app| {
+                let Some(app_rc) = app.borrow().clone() else {
+                    return;
+                };
+                let Ok(mut app) = app_rc.try_borrow_mut() else {
+                    return;
+                };
+                let pending_pair = app.st.web_server.pending_pair();
+                let pending_quickshare = app.st.quickshare.pending();
+                let modal_open = app.st.widget_state.is_modal_open(
+                    pending_pair.is_some(),
+                    pending_quickshare.is_some(),
+                );
+                app.st.on_pointer(
+                    PointerPhase::Move,
+                    x,
+                    y,
+                    modal_open,
+                    canvas_c.width() as i32,
+                );
+            });
         }) as Box<dyn FnMut(web_sys::MouseEvent)>);
         let _ = canvas.add_event_listener_with_callback("mousemove", closure.as_ref().unchecked_ref());
         closure.forget();
@@ -676,9 +625,16 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut
 
     // Wheel -> on_scroll.
     {
-        let st_c = Rc::clone(&st_ref);
         let closure = Closure::wrap(Box::new(move |e: web_sys::WheelEvent| {
-            st_c.borrow_mut().on_scroll(e.delta_y() as f32);
+            APP.with(|app| {
+                let Some(app_rc) = app.borrow().clone() else {
+                    return;
+                };
+                let Ok(mut app) = app_rc.try_borrow_mut() else {
+                    return;
+                };
+                app.st.on_scroll(e.delta_y() as f32);
+            });
         }) as Box<dyn FnMut(web_sys::WheelEvent)>);
         let _ = canvas.add_event_listener_with_callback("wheel", closure.as_ref().unchecked_ref());
         closure.forget();
