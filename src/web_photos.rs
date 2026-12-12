@@ -157,3 +157,8 @@ pub async fn load_all() -> Result<Vec<(String, Vec<u8>)>, JsValue> {
 /// forced to 1.0 s while the override is active.
 #[cfg(target_arch = "wasm32")]
 pub static PENDING_SLIDE_OVERRIDE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Test hook (wasm32 only): `?pf_test=...&play_radio` asks the first `tick()`
+/// to start the radio (browser autoplay must be allowed). Consumed once.
+#[cfg(target_arch = "wasm32")]
+pub static PENDING_PLAY_RADIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

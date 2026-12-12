@@ -160,6 +160,17 @@ fn maybe_test_hook(window: Window) {
         crate::web_photos::PENDING_SLIDE_OVERRIDE.store(dm, std::sync::atomic::Ordering::Relaxed);
         web_sys::console::error_1(&format!("pf: hook: slide_secs override {v}s").into());
     }
+    if query.split('&').any(|kv| kv == "play_radio") {
+        crate::web_photos::PENDING_PLAY_RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
+        web_sys::console::error_1(&"pf: hook: play_radio requested".into());
+    }
+    if let Some(u) = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("radio_url="))
+    {
+        crate::radio::set_pending_radio_url(u.to_owned());
+        web_sys::console::error_1(&format!("pf: hook: radio_url override {u}").into());
+    }
     let Some(value) = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("pf_test="))
@@ -198,17 +209,28 @@ fn maybe_test_hook(window: Window) {
             }
         }
         // Strip the query, then reload once: the photos now come from IndexedDB.
-        // Keep the slide_secs override across the reload (it is re-applied on
-        // every load and never saved to localStorage).
+        // Keep the test overrides (slide_secs, play_radio, radio_url) across the
+        // reload; they are re-applied on every load and never persisted.
         if let Some(w) = web_sys::window() {
             let mut url = w
                 .location()
                 .pathname()
                 .unwrap_or_else(|_| "/".to_owned());
+            let mut params: Vec<String> = Vec::new();
             let slide = crate::web_photos::PENDING_SLIDE_OVERRIDE
                 .load(std::sync::atomic::Ordering::Relaxed);
             if slide > 0 {
-                url = format!("{url}?slide_secs={}", slide as f32 / 10.0);
+                params.push(format!("slide_secs={}", slide as f32 / 10.0));
+            }
+            if crate::web_photos::PENDING_PLAY_RADIO.load(std::sync::atomic::Ordering::Relaxed) {
+                params.push("play_radio".to_owned());
+            }
+            if let Ok(slot) = crate::radio::PENDING_RADIO_URL.lock()
+                && let Some(radio_url) = slot.as_ref() {
+                    params.push(format!("radio_url={radio_url}"));
+                }
+            if !params.is_empty() {
+                url = format!("{url}?{}", params.join("&"));
             }
             let _ = w.history().and_then(|h| {
                 h.replace_state_with_url(&JsValue::NULL, "", Some(&url))
@@ -378,6 +400,13 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
     let now = Instant::now();
     let dt = (now - app.last_tick).as_secs_f32().min(0.1);
     app.last_tick = now;
+
+    // TEST HOOK: `&play_radio` starts the radio once on the first tick
+    // (browser autoplay must be allowed; see xshot.sh user prefs).
+    if crate::web_photos::PENDING_PLAY_RADIO.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        app.st.radio.play();
+        web_sys::console::error_1(&"pf: radio play requested by hook".into());
+    }
 
     let pending_pair = app.st.web_server.pending_pair();
     let pending_quickshare = app.st.quickshare.pending();

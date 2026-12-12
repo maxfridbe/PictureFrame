@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -131,6 +133,8 @@ impl RadioPlayer {
             st.volume_pct = next;
         }
         send_android_volume_key(24); // KEYCODE_VOLUME_UP
+        #[cfg(target_arch = "wasm32")]
+        web_audio_set_volume(next);
     }
 
     /// Decreases radio playback volume (software gain + Android media volume).
@@ -142,6 +146,8 @@ impl RadioPlayer {
             st.volume_pct = next;
         }
         send_android_volume_key(25); // KEYCODE_VOLUME_DOWN
+        #[cfg(target_arch = "wasm32")]
+        web_audio_set_volume(next);
     }
 
     /// Returns a snapshot of the current radio state.
@@ -177,6 +183,8 @@ impl RadioPlayer {
             st.playing = false;
             st.state_text = "Stopped".to_owned();
         }
+        #[cfg(target_arch = "wasm32")]
+        web_audio_stop();
     }
 
     /// Advances to the next station and plays it if currently active.
@@ -226,6 +234,7 @@ impl RadioPlayer {
         }
 
         let status = Arc::clone(&self.status);
+        #[cfg(not(target_arch = "wasm32"))]
         let vol = Arc::clone(&self.volume_pct);
         let url_owned = url.to_owned();
         #[cfg(not(target_arch = "wasm32"))]
@@ -243,9 +252,12 @@ impl RadioPlayer {
             });
         #[cfg(target_arch = "wasm32")]
         {
-            // No threads / AAudio on web: radio streaming is a no-op (Web Audio
-            // arrives in 4c).
-            drop((url_owned, stop, vol, status));
+            // No threads / AAudio on web: stream through a shared
+            // HTMLAudioElement (browser plays the MP3 stream directly).
+            let url = take_pending_radio_url().unwrap_or_else(|| url.to_owned());
+            let vol = self.volume_pct.load(Ordering::Relaxed);
+            web_audio_set(Some(&url), vol);
+            let _ = (url_owned, stop, vol, status);
         }
     }
 }
@@ -264,6 +276,113 @@ fn send_android_volume_key(keycode: i32) {
 
 #[cfg(target_arch = "wasm32")]
 fn send_android_volume_key(_keycode: i32) {}
+
+// Web playback: a single reused HTMLAudioElement (created on first use).
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static AUDIO: std::cell::RefCell<Option<web_sys::HtmlAudioElement>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// TEST HOOK (wasm32 only): `?pf_test=...&radio_url=URL` replaces the station
+/// stream URL for this page load (used to verify playback with a local file
+/// when the public stream is unreachable). Consumed by `RadioPlayer::play`.
+#[cfg(target_arch = "wasm32")]
+pub static PENDING_RADIO_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Web playback: sets `radio_url` override (test hook).
+#[cfg(target_arch = "wasm32")]
+pub fn set_pending_radio_url(url: String) {
+    if let Ok(mut slot) = PENDING_RADIO_URL.lock() {
+        *slot = Some(url);
+    }
+}
+
+/// Web playback: takes the `radio_url` override, if any (test hook).
+#[cfg(target_arch = "wasm32")]
+fn take_pending_radio_url() -> Option<String> {
+    PENDING_RADIO_URL.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Web playback helper: returns the shared HTMLAudioElement, creating it once.
+#[cfg(target_arch = "wasm32")]
+fn audio_element() -> Option<web_sys::HtmlAudioElement> {
+    AUDIO.with(|cell| {
+        if let Some(audio) = cell.borrow().as_ref() {
+            return Some(audio.clone());
+        }
+        let document = web_sys::window()?.document()?;
+        let el = document.create_element("audio").ok()?;
+        let audio = el.dyn_into::<web_sys::HtmlAudioElement>().ok()?;
+        audio.set_preload("none");
+        *cell.borrow_mut() = Some(audio.clone());
+        Some(audio)
+    })
+}
+
+/// Web playback: starts/pauses the HTMLAudioElement and mirrors the volume.
+#[cfg(target_arch = "wasm32")]
+fn web_audio_set(url: Option<&str>, volume_pct: u32) {
+    let Some(audio) = audio_element() else { return };
+    audio.set_volume((volume_pct as f64 / 100.0).clamp(0.0, 1.0));
+    match url {
+        Some(url) => {
+            // Diagnostic: probe codec support and log load errors with codes.
+            let mpeg = audio.can_play_type("audio/mpeg");
+            web_sys::console::error_1(&format!("pf: radio canPlayType(audio/mpeg)={mpeg:?}").into());
+            let err_log = wasm_bindgen::prelude::Closure::once_into_js(|_: wasm_bindgen::JsValue| {
+                if let Some(audio) = audio_element()
+                    && let Some(err) = audio.error() {
+                        web_sys::console::error_1(
+                            &format!(
+                                "pf: radio audio error code={} msg={}",
+                                err.code() as i32,
+                                err.message()
+                            )
+                            .into(),
+                        );
+                    }
+            });
+            let _ = audio.add_event_listener_with_callback(
+                "error",
+                err_log.as_ref().unchecked_ref::<js_sys::Function>(),
+            );
+            audio.set_src(url);
+            // Diagnostic: log when the browser actually starts rendering audio.
+            let playing_log = wasm_bindgen::prelude::Closure::once_into_js(|_: wasm_bindgen::JsValue| {
+                web_sys::console::error_1(&"pf: radio audio playing".into());
+            });
+            let _ = audio.add_event_listener_with_callback(
+                "playing",
+                playing_log.as_ref().unchecked_ref::<js_sys::Function>(),
+            );
+            if let Err(e) = audio.play() {
+                log::warn!("HTMLAudioElement play failed: {e:?}");
+            }
+        }
+        None => {
+            let _ = audio.pause();
+            audio.set_src("");
+        }
+    }
+}
+
+/// Web playback: stops the shared element (used by `RadioPlayer::stop`).
+#[cfg(target_arch = "wasm32")]
+fn web_audio_stop() {
+    if let Some(audio) = audio_element() {
+        let _ = audio.pause();
+        audio.set_src("");
+    }
+}
+
+/// Web playback: applies the volume to the shared element without changing src.
+#[cfg(target_arch = "wasm32")]
+fn web_audio_set_volume(volume_pct: u32) {
+    if let Some(audio) = audio_element() {
+        audio.set_volume((volume_pct as f64 / 100.0).clamp(0.0, 1.0));
+    }
+}
 
 /// Connects to an HTTP MP3 stream, decodes with `symphonia`, and writes PCM to Android `AAudio`.
 #[cfg(not(target_arch = "wasm32"))]
