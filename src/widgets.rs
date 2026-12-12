@@ -141,6 +141,8 @@ pub struct SystemMetrics {
     pub mem_total_mb: u64,
     /// SoC temperature in Celsius, if readable.
     pub cpu_temp_c: Option<f32>,
+    /// CPU model name (Linux: first `model name` from /proc/cpuinfo).
+    pub cpu_model: Option<String>,
 }
 
 /// Interactive countdown timer state with total duration tracking for the circular dial.
@@ -1401,8 +1403,10 @@ impl WidgetState {
                 }
             }
 
-            // 3d. Live System card
-            if toggles.system_widget {
+            // 3d. Live System card (hidden on web: no local hardware telemetry
+            // in the browser; Android shows RK3326 + RAM; Linux shows the host
+            // CPU model + RAM + temperature).
+            if toggles.system_widget && !cfg!(target_arch = "wasm32") {
                 let id = egui::Id::new("card_system");
                 let reveal = self.card_reveal_alpha(id, dt);
                 let fill = scaled_fill(15, 28, 44, 170, reveal);
@@ -1416,6 +1420,14 @@ impl WidgetState {
                     .cpu_temp_c
                     .map(|t| format!("{t:.0}°C"))
                     .unwrap_or_else(|| "—".to_owned());
+                let cpu_name = if cfg!(target_os = "android") {
+                    "RK3326".to_owned()
+                } else {
+                    self.metrics
+                        .cpu_model
+                        .clone()
+                        .unwrap_or_else(|| "Linux".to_owned())
+                };
                 let resp = egui::Area::new(egui::Id::new("w_system"))
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
@@ -1423,7 +1435,7 @@ impl WidgetState {
                             ui.set_width(rail_w - 28.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{}  RK3326  {temp_str}", icons::CHIP))
+                                    RichText::new(format!("{}  {cpu_name}  {temp_str}", icons::CHIP))
                                         .size(15.0)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -2754,30 +2766,53 @@ fn draw_quickshare_overlay(ctx: &egui::Context, qs: &PendingQuickShare) -> Optio
     out
 }
 
-/// Reads RAM availability and SoC thermal zone temperature from `/proc` and `/sys`.
+/// Reads RAM availability, CPU model and SoC thermal zone temperature from
+/// `/proc` and `/sys`. On wasm32 `std::fs` is a no-op, so the metrics stay
+/// zeroed and the System widget is hidden (see draw code).
 fn read_system_metrics() -> SystemMetrics {
+    #[cfg(not(target_arch = "wasm32"))]
     let mut m = SystemMetrics::default();
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
-        for line in meminfo.lines() {
-            if let Some(val) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    m.mem_total_mb = kb / 1024;
-                }
-            } else if let Some(val) = line.strip_prefix("MemAvailable:")
-                && let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+    #[cfg(target_arch = "wasm32")]
+    let m = SystemMetrics::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(val) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                    {
+                        m.mem_total_mb = kb / 1024;
+                    }
+                } else if let Some(val) = line.strip_prefix("MemAvailable:")
+                    && let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
                 {
                     m.mem_free_mb = kb / 1024;
                 }
+            }
         }
+        if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
+            && let Some(model) = cpuinfo
+                .lines()
+                .find_map(|l| l.strip_prefix("model name"))
+                .and_then(|v| v.split_once(':').map(|(_, r)| r.trim().to_owned()))
+                .or_else(|| {
+                    // Raspberry Pi / some ARM boards use `Hardware` instead.
+                    cpuinfo.lines().find_map(|l| {
+                        l.strip_prefix("Hardware")
+                            .and_then(|v| v.split_once(':').map(|(_, r)| r.trim().to_owned()))
+                    })
+                })
+        {
+            m.cpu_model = Some(model);
+        }
+        if let Ok(raw) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+            && let Ok(milli_c) = raw.trim().parse::<f32>() {
+                m.cpu_temp_c = Some(if milli_c > 200.0 {
+                    milli_c / 1000.0
+                } else {
+                    milli_c
+                });
+            }
     }
-    if let Ok(raw) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
-        && let Ok(milli_c) = raw.trim().parse::<f32>() {
-            m.cpu_temp_c = Some(if milli_c > 200.0 {
-                milli_c / 1000.0
-            } else {
-                milli_c
-            });
-        }
     m
 }
