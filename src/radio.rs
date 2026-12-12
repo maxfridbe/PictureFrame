@@ -242,6 +242,7 @@ fn send_android_volume_key(keycode: i32) {
 }
 
 /// Connects to an HTTP MP3 stream, decodes with `symphonia`, and writes PCM to Android `AAudio`.
+#[cfg(not(target_arch = "wasm32"))]
 fn stream_mp3_to_aaudio(
     url: &str,
     stop: &AtomicBool,
@@ -572,4 +573,15 @@ impl AlarmRinger {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.ringing = false;
     }
+}
+
+/// Web fallback: MP3 streaming via ureq + AAudio is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn stream_mp3_to_aaudio(
+    _url: &str,
+    _stop: &AtomicBool,
+    _volume_pct: &AtomicU32,
+    _status: &Mutex<RadioStatus>,
+) -> Result<()> {
+    bail!("radio streaming unavailable in browser")
 }

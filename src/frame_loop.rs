@@ -6,7 +6,8 @@
 //! `egl`, `AndroidApp`, `MainEvent` or `InputEvent`; those stay Android-side.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::time::Instant;
 
 use crate::config::DisplayMode;
 use crate::gfx::Gfx;

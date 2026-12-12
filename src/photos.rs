@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+use crate::time::Instant;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Utc};

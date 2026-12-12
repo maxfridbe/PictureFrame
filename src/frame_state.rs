@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use crate::time::Instant;
 
 use crate::config::FrameConfig;
 use crate::net_services::ZipLookupResult;

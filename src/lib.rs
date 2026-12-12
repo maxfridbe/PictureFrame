@@ -14,22 +14,36 @@ mod icons;
 mod linux_main;
 #[cfg(all(feature = "linux", not(target_os = "android")))]
 pub use linux_main::run_linux;
+#[cfg(target_arch = "wasm32")]
+#[path = "mdns_stub.rs"]
+mod mdns;
+#[cfg(not(target_arch = "wasm32"))]
 mod mdns;
 mod net_services;
 mod photos;
 mod pointer;
+#[cfg(target_arch = "wasm32")]
+#[path = "quickshare_stub.rs"]
+mod quickshare;
+#[cfg(not(target_arch = "wasm32"))]
 mod quickshare;
 mod radio;
 mod renderer;
 mod techhurts;
+mod time;
 mod ui;
+#[cfg(target_arch = "wasm32")]
+#[path = "webserver_stub.rs"]
+mod webserver;
+#[cfg(not(target_arch = "wasm32"))]
 mod webserver;
 mod widgets;
 
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::time::Instant;
 
 #[cfg(target_os = "android")]
 use android_activity::input::{InputEvent, MotionAction};

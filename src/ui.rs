@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::time::Instant;
 
 use egui::{Align2, Color32, Frame, Margin, RichText, Rounding, ScrollArea, Stroke, Vec2};
 

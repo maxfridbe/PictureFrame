@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+use crate::time::Instant;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike};
 use egui::{

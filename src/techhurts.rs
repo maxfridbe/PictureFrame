@@ -6,7 +6,8 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use egui::{Color32, ColorImage, Pos2, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
@@ -233,6 +234,7 @@ fn find_first_14_digits(s: &str) -> Option<&str> {
 }
 
 /// Downloads a URL into memory with generous timeouts for satellite imagery.
+#[cfg(not(target_arch = "wasm32"))]
 fn http_get_bytes(url: &str, user_agent: &str) -> Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -365,6 +367,8 @@ fn format_calc(v: f64) -> String {
 }
 
 /// Sends a Roku/Hisense ECP keypress asynchronously to `http://<ip>:8060/keypress/<key>`.
+/// Sends a TV remote keypress over the LAN. No-op on web (no LAN sockets).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn send_tv_remote_key(tv_ip: &str, key: &'static str) {
     let ip = tv_ip.trim().to_owned();
     if ip.is_empty() {
@@ -384,6 +388,10 @@ pub fn send_tv_remote_key(tv_ip: &str, key: &'static str) {
             }
         });
 }
+
+/// Web fallback: TV remote keypress is a no-op (no LAN sockets in a browser).
+#[cfg(target_arch = "wasm32")]
+pub fn send_tv_remote_key(_tv_ip: &str, _key: &'static str) {}
 
 /// Paints the TechHurts circular countdown dial (ring empties as time runs down, turns red when done).
 pub fn draw_timer_dial(ui: &mut egui::Ui, remaining: u64, total: u64, finished: bool) {
@@ -558,6 +566,7 @@ impl GoesInspector {
 }
 
 /// Downloads NOAA GOES-19 5424x5424 JPEG in chunks, reporting live progress `[0.0, 1.0]`.
+#[cfg(not(target_arch = "wasm32"))]
 fn download_goes_hires(shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -616,4 +625,16 @@ fn download_goes_hires(shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
         sh.status = format!("NOAA GOES-19 GEOCOLOR ({w}x{h}) • Pinch to zoom • Drag to pan");
     }
     Ok(())
+}
+
+/// Web fallback: satellite fetch via ureq is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn http_get_bytes(_url: &str, _user_agent: &str) -> Result<Vec<u8>> {
+    bail!("satellite imagery unavailable in browser")
+}
+
+/// Web fallback: GOES hi-res download via ureq is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn download_goes_hires(_shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
+    bail!("satellite imagery unavailable in browser")
 }

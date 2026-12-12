@@ -9,7 +9,7 @@
 //! `modal_open`; no `egl`, `AndroidApp`, `MainEvent` or `InputEvent`.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use crate::time::Instant;
 
 use crate::gfx::Gfx;
 use crate::renderer::Slide;

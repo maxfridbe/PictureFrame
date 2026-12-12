@@ -6,7 +6,8 @@ use std::net::UdpSocket;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -224,6 +225,7 @@ fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
 }
 
 /// Queries public NTP servers over UDP 123 and attempts to sync the Android system clock via `su`.
+#[cfg(not(target_arch = "wasm32"))]
 fn query_sntp() -> Result<NtpStatus> {
     let sock = UdpSocket::bind("0.0.0.0:0").context("failed to bind UDP socket")?;
     sock.set_read_timeout(Some(NTP_TIMEOUT))?;
@@ -365,6 +367,7 @@ struct ZipPlace {
 }
 
 /// Resolves a 5-digit US ZIP code via `https://api.zippopotam.us/us/<zip>`.
+#[cfg(not(target_arch = "wasm32"))]
 fn lookup_us_zip(zip: &str) -> Result<ZipLookupResult> {
     let trimmed = zip.trim();
     if trimmed.len() != 5 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
@@ -403,6 +406,7 @@ fn lookup_us_zip(zip: &str) -> Result<ZipLookupResult> {
 }
 
 /// Fetches current hourly and next-period forecast from `https://api.weather.gov`.
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_nws_weather(lat: f64, lon: f64) -> Result<WeatherData> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
@@ -479,4 +483,22 @@ fn fetch_nws_weather(lat: f64, lon: f64) -> Result<WeatherData> {
         next_period,
         forecast_7day: forecast_periods,
     })
+}
+
+/// Web fallback: NTP over UDP is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn query_sntp() -> Result<NtpStatus> {
+    bail!("NTP unavailable in browser")
+}
+
+/// Web fallback: ZIP lookup via ureq is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn lookup_us_zip(_zip: &str) -> Result<ZipLookupResult> {
+    bail!("ZIP lookup unavailable in browser")
+}
+
+/// Web fallback: weather.gov fetch via ureq is unavailable in the browser.
+#[cfg(target_arch = "wasm32")]
+fn fetch_nws_weather(_lat: f64, _lon: f64) -> Result<WeatherData> {
+    bail!("weather unavailable in browser")
 }
