@@ -870,6 +870,9 @@ impl WidgetState {
             }
         }
         let mut left_y = clock_default_y + if toggles.clock { 222.0 } else { 0.0 };
+        // Bottom edge of the THROUGH YOUR LENS card (for the small-screen
+        // guard in section 4; stays 0.0 when the card is disabled).
+        let mut lens_bottom = 0.0;
 
         // 2a. NWS Weather directly below the clock (draggable after 3s hold, tap for 7-day forecast)
         if toggles.weather_widget {
@@ -970,13 +973,17 @@ impl WidgetState {
                 .get("lens")
                 .map(|p| Pos2::new(p[0], p[1]))
                 .unwrap_or(Pos2::new(LEFT_MARGIN, left_y));
+            let count_word = if photo_count == 1 { "photo" } else { "photos" };
             let taken_line = match photo_date {
                 Some(d) => format_relative_photo_date(d, now_local.date_naive()),
-                None => format!("{photo_name}  •  {photo_count} photos"),
+                None => format!("{photo_name}  •  {photo_count} {count_word}"),
             };
             let detail_line = match camera_model {
                 Some(model) => format!("{model}  •  {photo_name}"),
-                None => format!("{photo_name}  •  {photo_count} photos"),
+                // No date and no camera model: the title line already shows
+                // "name • N photos" — never repeat it verbatim below.
+                None if photo_date.is_none() => String::new(),
+                None => format!("{photo_name}  •  {photo_count} {count_word}"),
             };
 
             let resp = egui::Area::new(egui::Id::new("w_photo_card"))
@@ -997,15 +1004,18 @@ impl WidgetState {
                                 .strong()
                                 .color(Color32::WHITE),
                         );
-                        ui.label(
-                            RichText::new(detail_line)
-                                .size(13.0)
-                                .color(Color32::from_rgba_unmultiplied(226, 232, 240, 220)),
-                        );
+                        if !detail_line.is_empty() {
+                            ui.label(
+                                RichText::new(detail_line)
+                                    .size(13.0)
+                                    .color(Color32::from_rgba_unmultiplied(226, 232, 240, 220)),
+                            );
+                        }
                     });
                 });
             self.card_rects.insert(lens_id, resp.response.rect);
             self.drag_rects.insert("lens".to_owned(), resp.response.rect);
+            lens_bottom = resp.response.rect.max.y;
         }
 
         // 3. Right-side Individual Draggable Widgets (stack neatly by default, each draggable after 3s hold)
@@ -1547,6 +1557,18 @@ impl WidgetState {
         // 4. Bottom Upcoming Calendar Events Row (draggable after 3s hold, big & bold)
         if toggles.upcoming && !self.feed.upcoming.is_empty() {
             let row_y = if toggles.bottom_bar { h - 305.0 } else { h - 220.0 };
+            // Small-screen guard: on short screens (e.g. the 1152x635 web
+            // canvas) the left column's clock + weather + THROUGH YOUR LENS
+            // cards reach into the bottom row. Push the row below the lens
+            // card when needed (the row may clip at the screen bottom — that
+            // is still better than overlapping). Strictly guarded to heights
+            // < 720, so Android/Linux layouts at their usual sizes are
+            // unchanged.
+            let row_y = if h < 720.0 && lens_bottom > 0.0 {
+                row_y.max(lens_bottom + 12.0)
+            } else {
+                row_y
+            };
             let card_w = ((w - LEFT_MARGIN - 405.0 - 24.0) / 3.0).clamp(250.0, 425.0);
             let dragging_up = self.drag_active_key.as_deref() == Some("upcoming");
             let up_pos = widget_positions
