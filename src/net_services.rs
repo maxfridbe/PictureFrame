@@ -5,7 +5,6 @@
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::time::Instant;
@@ -17,9 +16,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
-#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
 
 /// NTP servers queried in order during SNTP sync.
@@ -43,7 +40,6 @@ const NTP_TIMEOUT: Duration = Duration::from_secs(4);
 const NTP_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Interval between automatic NWS weather refreshes.
-#[cfg(not(target_arch = "wasm32"))]
 const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// User-Agent header required by `api.weather.gov` API policy.
@@ -135,7 +131,7 @@ impl NetServices {
             .name("net-services".to_owned())
             .spawn(move || worker_loop(st, co));
         #[cfg(target_arch = "wasm32")]
-        drop((st, co));
+        wasm_bindgen_futures::spawn_local(async move { weather_worker_web(st, co).await });
 
         Self { state, coords }
     }
@@ -302,13 +298,11 @@ fn query_sntp() -> Result<NtpStatus> {
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct PointsResp {
     properties: PointsProps,
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct PointsProps {
     #[serde(rename = "forecastHourly")]
     forecast_hourly: String,
@@ -318,32 +312,27 @@ struct PointsProps {
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct RelLocation {
     properties: RelLocationProps,
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct RelLocationProps {
     city: String,
     state: String,
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct ForecastResp {
     properties: ForecastProps,
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct ForecastProps {
     periods: Vec<ForecastPeriod>,
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct ForecastPeriod {
     name: String,
     temperature: i32,
@@ -360,7 +349,6 @@ struct ForecastPeriod {
 }
 
 #[derive(Deserialize)]
-#[cfg(not(target_arch = "wasm32"))]
 struct HumidityVal {
     value: Option<f32>,
 }
@@ -532,4 +520,111 @@ fn lookup_us_zip(_zip: &str) -> Result<ZipLookupResult> {
 #[cfg(target_arch = "wasm32")]
 fn fetch_nws_weather(_lat: f64, _lon: f64) -> Result<WeatherData> {
     bail!("weather unavailable in browser")
+}
+
+/// Web weather worker: polls `api.weather.gov` via `fetch` every 15 minutes
+/// (or when coordinates change). api.weather.gov sends CORS headers, so the
+/// browser can read the JSON directly.
+#[cfg(target_arch = "wasm32")]
+async fn weather_worker_web(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
+    let mut last_weather: Option<crate::time::Instant> = None;
+    let mut last_coords = (0.0_f64, 0.0_f64);
+    loop {
+        let cur_coords = coords.lock().map(|c| *c).unwrap_or((27.3364, -82.5307));
+        let due = last_weather
+            .is_none_or(|t| t.elapsed() >= WEATHER_REFRESH_INTERVAL)
+            || cur_coords != last_coords;
+        if due {
+            last_coords = cur_coords;
+            match fetch_nws_weather_web(cur_coords.0, cur_coords.1).await {
+                Ok(w) => {
+                    log::info!(
+                        "NWS weather updated: {} {}{} ({})",
+                        w.location_name,
+                        w.temp,
+                        w.unit,
+                        w.short_forecast
+                    );
+                    if let Ok(mut guard) = state.lock() {
+                        guard.weather = Some(w);
+                        guard.weather_error = None;
+                    }
+                }
+                Err(err) => {
+                    log::warn!("NWS weather fetch failed: {err:#}");
+                    if let Ok(mut guard) = state.lock() {
+                        guard.weather_error = Some(format!("{err}"));
+                    }
+                }
+            }
+            last_weather = Some(crate::time::Instant::now());
+        }
+        crate::techhurts::web_sleep(10_000).await;
+    }
+}
+
+/// Fetches current hourly and next-period forecast from `api.weather.gov`
+/// through the browser `fetch` API.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_nws_weather_web(lat: f64, lon: f64) -> Result<WeatherData> {
+    let points_url = format!("https://api.weather.gov/points/{lat:.4},{lon:.4}");
+    let points_bytes = crate::techhurts::web_fetch_bytes(&points_url).await?;
+    let points: PointsResp =
+        serde_json::from_slice(&points_bytes).context("failed to parse weather.gov points JSON")?;
+
+    let location_name = points
+        .properties
+        .relative_location
+        .map(|r| format!("{}, {}", r.properties.city, r.properties.state))
+        .unwrap_or_else(|| format!("{lat:.2}, {lon:.2}"));
+
+    let hourly_bytes = crate::techhurts::web_fetch_bytes(&points.properties.forecast_hourly).await?;
+    let hourly: ForecastResp =
+        serde_json::from_slice(&hourly_bytes).context("failed to parse weather.gov hourly JSON")?;
+
+    let cur = hourly
+        .properties
+        .periods
+        .first()
+        .context("weather.gov hourly returned no periods")?;
+
+    let forecast_bytes = crate::techhurts::web_fetch_bytes(&points.properties.forecast).await;
+    let forecast_periods: Vec<DayForecast> = forecast_bytes
+        .ok()
+        .and_then(|b| serde_json::from_slice::<ForecastResp>(&b).ok())
+        .map(|f| {
+            f.properties
+                .periods
+                .into_iter()
+                .take(14)
+                .map(|p| DayForecast {
+                    name: p.name,
+                    temp: p.temperature,
+                    unit: p.temperature_unit,
+                    short_forecast: p.short_forecast,
+                    wind: format!("{} {}", p.wind_speed, p.wind_direction),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let next_period = forecast_periods
+        .get(1)
+        .map(|p| format!("{}: {}°{} • {}", p.name, p.temp, p.unit, p.short_forecast))
+        .unwrap_or_default();
+
+    Ok(WeatherData {
+        location_name,
+        temp: cur.temperature,
+        unit: cur.temperature_unit.clone(),
+        short_forecast: cur.short_forecast.clone(),
+        wind: format!("{} {}", cur.wind_speed, cur.wind_direction),
+        humidity: cur
+            .relative_humidity
+            .as_ref()
+            .and_then(|h| h.value)
+            .map(|v| v.round() as i32),
+        next_period,
+        forecast_7day: forecast_periods,
+    })
 }

@@ -6,6 +6,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 use std::time::Duration;
 use crate::time::Instant;
@@ -76,7 +77,7 @@ impl SatelliteWidgets {
             .name("techhurts-sat".to_owned())
             .spawn(move || sat_worker_loop(bg));
         #[cfg(target_arch = "wasm32")]
-        drop(bg);
+        wasm_bindgen_futures::spawn_local(async move { sat_worker_loop_web(bg).await });
         Self {
             shared,
             goes_tex: None,
@@ -120,6 +121,7 @@ impl SatelliteWidgets {
 }
 
 /// Polls GOES East and Himawari-8 every 10 minutes whenever enabled.
+#[cfg(not(target_arch = "wasm32"))]
 fn sat_worker_loop(shared: Arc<Mutex<SatShared>>) {
     // Allow SNTP to fix system clock on boot before opening TLS connections.
     thread::sleep(Duration::from_secs(3));
@@ -525,7 +527,16 @@ impl GoesInspector {
                 }
             });
         #[cfg(target_arch = "wasm32")]
-        drop(sh);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(e) = download_goes_hires_web(&sh).await {
+                log::warn!("GOES high-res download failed: {e:#}");
+                if let Ok(mut s) = sh.lock() {
+                    s.loading = false;
+                    s.error = Some(format!("Download failed: {e}"));
+                    s.status = format!("Error: {e}");
+                }
+            }
+        });
     }
 
     /// Applies a 2-finger pinch zoom multiplier to the inspector.
@@ -640,6 +651,137 @@ fn download_goes_hires(shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
 #[cfg(target_arch = "wasm32")]
 fn http_get_bytes(_url: &str, _user_agent: &str) -> Result<Vec<u8>> {
     bail!("satellite imagery unavailable in browser")
+}
+
+/// Fetches a URL through the browser `fetch` API (server must send CORS headers).
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn web_fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    let window = web_sys::window().context("no window")?;
+    let promise = window.fetch_with_str(url);
+    let resp = JsFuture::from(promise)
+        .await
+        .map_err(|e| anyhow::anyhow!("GET {url}: {e:?}"))?;
+    let resp = resp.dyn_into::<web_sys::Response>()
+        .map_err(|e| anyhow::anyhow!("response not a web_sys::Response: {e:?}"))?;
+    if !resp.ok() {
+        bail!("{url} returned status {}", resp.status());
+    }
+    let buf = JsFuture::from(
+        resp.array_buffer()
+            .map_err(|e| anyhow::anyhow!("array_buffer failed: {e:?}"))?,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("read response body: {e:?}"))?;
+    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+    if bytes.is_empty() {
+        bail!("empty response from {url}");
+    }
+    Ok(bytes)
+}
+
+/// Sleeps `ms` milliseconds using the browser `setTimeout` (web only).
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn web_sleep(ms: i32) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::Closure;
+    use wasm_bindgen_futures::JsFuture;
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let resolve2 = resolve.clone();
+        let closure = Closure::wrap(Box::new(move |_: wasm_bindgen::JsValue| {
+            let _ = resolve2.call0(&wasm_bindgen::JsValue::NULL);
+        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+        let func = closure.as_ref().unchecked_ref();
+        let _ = web_sys::window()
+            .expect("window")
+            .set_timeout_with_callback_and_timeout_and_arguments_0(func, ms);
+        closure.forget();
+    });
+    JsFuture::from(promise).await.ok();
+}
+
+/// Decodes a GOES East JPEG into the TechHurts 60% North America thumbnail.
+#[cfg(target_arch = "wasm32")]
+fn goes_frame_from_bytes(bytes: &[u8]) -> Result<SatFrame> {
+    let img = image::load_from_memory(bytes).context("decode GOES East JPEG")?;
+    // Match TechHurts CropConfig default: top-left 60% x 60% (North America).
+    let cw = ((img.width() as f32) * 0.60).round().max(16.0) as u32;
+    let ch = ((img.height() as f32) * 0.60).round().max(16.0) as u32;
+    let cropped = img.crop_imm(0, 0, cw, ch);
+    let resized = cropped
+        .resize_exact(SAT_THUMB_DIM, SAT_THUMB_DIM, FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = resized.dimensions();
+    let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], resized.as_raw());
+    Ok(SatFrame {
+        image: color_img,
+        updated_label: "NOAA GOES-19 • North America".to_owned(),
+    })
+}
+
+/// Web satellite worker: polls GOES East via `fetch` every 10 minutes when enabled.
+/// Himawari is NOT fetched on web (CIRA SLIDER sends no CORS headers): the widget
+/// shows the substitution notice instead of looping on fetch errors.
+#[cfg(target_arch = "wasm32")]
+async fn sat_worker_loop_web(shared: Arc<Mutex<SatShared>>) {
+    let mut last_goes: Option<Instant> = None;
+    loop {
+        let want_goes = shared.lock().map(|s| s.want_goes).unwrap_or(false);
+        if want_goes && last_goes.is_none_or(|t| t.elapsed() >= SAT_REFRESH_INTERVAL) {
+            match web_fetch_bytes(GOES_EAST_URL).await.and_then(|b| goes_frame_from_bytes(&b)) {
+                Ok(frame) => {
+                    log::info!("GOES East satellite frame updated");
+                    if let Ok(mut s) = shared.lock() {
+                        s.goes_pending = Some(frame);
+                        s.goes_error = None;
+                    }
+                    last_goes = Some(Instant::now());
+                }
+                Err(e) => {
+                    log::warn!("GOES East fetch failed: {e:#}");
+                    if let Ok(mut s) = shared.lock() {
+                        s.goes_error = Some(format!("{e}"));
+                    }
+                    last_goes = Some(Instant::now());
+                }
+            }
+        }
+        if let Ok(mut s) = shared.lock()
+            && s.want_himawari
+            && s.himawari_error.is_none()
+        {
+            s.himawari_error = Some("Himawari unavailable in browser (no CORS)".to_owned());
+        }
+        web_sleep(2000).await;
+    }
+}
+
+/// Web hi-res GOES East download for the fullscreen inspector (no chunk progress;
+/// the browser `fetch` gives the whole body at once).
+#[cfg(target_arch = "wasm32")]
+async fn download_goes_hires_web(shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
+    if let Ok(mut sh) = shared.lock() {
+        sh.status = "Downloading high-res GOES-19...".to_owned();
+    }
+    let bytes = web_fetch_bytes(GOES_EAST_HIRES_URL).await?;
+    if let Ok(mut sh) = shared.lock() {
+        sh.progress = 0.93;
+        sh.status = "Decoding 5424x5424 satellite imagery...".to_owned();
+    }
+    let img = image::load_from_memory(&bytes).context("decode GOES high-res JPEG")?;
+    let resized = img
+        .resize(GOES_HIRES_TEX_DIM, GOES_HIRES_TEX_DIM, FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = resized.dimensions();
+    let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], resized.as_raw());
+    if let Ok(mut sh) = shared.lock() {
+        sh.pending_image = Some(color_img);
+        sh.progress = 1.0;
+        sh.loading = false;
+        sh.status = format!("NOAA GOES-19 GEOCOLOR ({w}x{h}) • Pinch to zoom • Drag to pan");
+    }
+    Ok(())
 }
 
 /// Web fallback: GOES hi-res download via ureq is unavailable in the browser.
