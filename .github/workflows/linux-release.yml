@@ -59,8 +59,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.version }}-linux
-          name: PictureFrame ${{ steps.ver.outputs.version }} (Linux)
+          # Same plain YY.MMDD.## tag the Android APK job uses; action-gh-release
+          # appends the files to the existing release (no separate -linux tag).
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: PictureFrame ${{ steps.ver.outputs.version }}
           generate_release_notes: true
           files: |
             PictureFrame-${{ steps.ver.outputs.version }}-linux-x86_64
