@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use glutin::config::{ConfigTemplateBuilder, GlConfig};
+use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface};
@@ -18,7 +18,7 @@ use glutin_winit::DisplayBuilder;
 use raw_window_handle::HasWindowHandle;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopBuilder};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -117,13 +117,11 @@ impl ApplicationHandler for App {
             })
             .expect("failed to create GL context");
 
-        let surface_attributes = unsafe {
-            SurfaceAttributesBuilder::<WindowSurface>::new().build(
-                raw_handle,
-                NonZeroU32::new(1280).unwrap(),
-                NonZeroU32::new(720).unwrap(),
-            )
-        };
+        let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_handle,
+            NonZeroU32::new(1280).unwrap(),
+            NonZeroU32::new(720).unwrap(),
+        );
         let surface: Surface<WindowSurface> = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &surface_attributes)
@@ -132,7 +130,8 @@ impl ApplicationHandler for App {
         // Make the context current AFTER the window surface exists, matching
         // the Android path (surface first, then make_current) so the first
         // paint actually reaches the visible surface.
-        let gl_context = unsafe { not_current.make_current(&surface) }
+        let gl_context = not_current
+            .make_current(&surface)
             .expect("make_current failed");
 
         let glow_ctx = std::sync::Arc::new(unsafe {
@@ -193,8 +192,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if button == MouseButton::Left {
-                    if let Some((x, y)) = self.cursor {
+                if button == MouseButton::Left
+                    && let Some((x, y)) = self.cursor {
                         let phase = match state {
                             ElementState::Pressed => PointerPhase::Down,
                             ElementState::Released => PointerPhase::Up,
@@ -208,7 +207,6 @@ impl ApplicationHandler for App {
                         self.st
                             .on_pointer(phase, x as f32, y as f32, modal_open, self.gfx.width);
                     }
-                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x, position.y));
@@ -321,7 +319,9 @@ pub fn run_linux() {
     let config_dir = linux_config_dir();
     patch_photo_dir(&config_dir);
 
-    let event_loop = EventLoopBuilder::new().build().expect("event loop build failed");
+    let event_loop = winit::event_loop::EventLoop::builder()
+        .build()
+        .expect("event loop build failed");
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut st = FrameState::new(&config_dir);

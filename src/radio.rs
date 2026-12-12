@@ -2,19 +2,32 @@
 
 //! Streaming internet radio player using pure-Rust MP3 decoding (`symphonia`) and Android `AAudio`.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::{CString, c_char, c_void};
+use std::ffi::c_int;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::audio::SampleBuffer;
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::codecs::DecoderOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::formats::FormatOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::meta::MetadataOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use symphonia::core::probe::Hint;
 
 /// `RTLD_NOW` flag passed to `dlopen` when loading `libaaudio.so`.
@@ -219,15 +232,14 @@ impl RadioPlayer {
         let _ = thread::Builder::new()
             .name("radio-stream".to_owned())
             .spawn(move || {
-                if let Err(err) = stream_mp3_to_aaudio(&url_owned, &stop, &vol, &status) {
-                    if !stop.load(Ordering::Relaxed) {
+                if let Err(err) = stream_mp3_to_aaudio(&url_owned, &stop, &vol, &status)
+                    && !stop.load(Ordering::Relaxed) {
                         log::warn!("Radio stream error: {err:#}");
                         if let Ok(mut st) = status.lock() {
                             st.playing = false;
                             st.state_text = format!("Err: {err}");
                         }
                     }
-                }
             });
         #[cfg(target_arch = "wasm32")]
         {
@@ -568,8 +580,8 @@ impl AlarmRinger {
                         // 1.0s repeating pattern: triple-beep chime (0..0.14, 0.20..0.34, 0.40..0.54)
                         let phase = t % 1.0;
                         let on = (phase < 0.14)
-                            || (phase >= 0.20 && phase < 0.34)
-                            || (phase >= 0.40 && phase < 0.54);
+                            || (0.20..0.34).contains(&phase)
+                            || (0.40..0.54).contains(&phase);
                         let amp = if on { 26_000.0_f32 } else { 0.0 };
                         let s1 = (2.0 * std::f32::consts::PI * 880.0 * t).sin();
                         let s2 = (2.0 * std::f32::consts::PI * 1318.5 * t).sin();

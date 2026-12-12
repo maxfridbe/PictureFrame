@@ -3,6 +3,7 @@
 //! Ported TechHurts widgets: live NOAA GOES-19 East & JMA Himawari-8/9 satellite imagery,
 //! interactive Calculator, circular Countdown Dial, and Wi-Fi TV Remote (Roku ECP / IP Control).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -528,6 +529,8 @@ impl GoesInspector {
     }
 
     /// Applies a 2-finger pinch zoom multiplier to the inspector.
+    /// Only reached via the Android multi-touch pinch path.
+    #[cfg(target_os = "android")]
     pub fn apply_pinch(&mut self, factor: f32) {
         if !self.open || !factor.is_finite() || factor <= 0.0 {
             return;

@@ -2,11 +2,14 @@
 //! `android_main` touch drain so Linux and web can reuse it.
 //!
 //! Contains EXACTLY the existing single-pointer behaviour for both
-//! situations: (a) menu hidden and no modal — widget touch + hold detector
-//! + conditional egui events in Widgets display mode; (b) the egui-only
-//! branch (hold cancelled, egui pointer events). Multi-touch GOES pinch
-//! stays in `android_main`. Mentions no egl/AndroidApp/MotionAction/
-//! InputEvent.
+//! situations:
+//!
+//! (a) menu hidden and no modal — widget touch + hold detector +
+//!     conditional egui events in Widgets display mode;
+//! (b) the egui-only branch (hold cancelled, egui pointer events).
+//!
+//! Multi-touch GOES pinch stays in `android_main`. Mentions no
+//! egl/AndroidApp/MotionAction/InputEvent.
 
 use crate::ui::GestureEvent;
 
@@ -16,6 +19,8 @@ pub enum PointerPhase {
     Down,
     Move,
     Up,
+    /// Only constructed by the Android touch drain (`MotionAction::Cancel`).
+    #[allow(dead_code)]
     Cancel,
 }
 

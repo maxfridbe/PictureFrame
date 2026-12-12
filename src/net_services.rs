@@ -2,17 +2,28 @@
 
 //! Background SNTP time synchronization and National Weather Service (`api.weather.gov`) client.
 
-use std::net::UdpSocket;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::UdpSocket;
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::Command;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
 
 /// NTP servers queried in order during SNTP sync.
+#[cfg(not(target_arch = "wasm32"))]
 const NTP_SERVERS: &[&str] = &[
     "time.nist.gov:123",
     "pool.ntp.org:123",
@@ -20,18 +31,23 @@ const NTP_SERVERS: &[&str] = &[
 ];
 
 /// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+#[cfg(not(target_arch = "wasm32"))]
 const NTP_TO_UNIX_EPOCH: u64 = 2_208_988_800;
 
 /// UDP timeout for each SNTP query attempt.
+#[cfg(not(target_arch = "wasm32"))]
 const NTP_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Interval between automatic SNTP re-syncs.
+#[cfg(not(target_arch = "wasm32"))]
 const NTP_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Interval between automatic NWS weather refreshes.
+#[cfg(not(target_arch = "wasm32"))]
 const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// User-Agent header required by `api.weather.gov` API policy.
+#[cfg(not(target_arch = "wasm32"))]
 const NWS_USER_AGENT: &str = "FrameViewer159K/0.1 (local-picture-frame)";
 
 /// Live SNTP synchronization status.
@@ -140,11 +156,10 @@ impl NetServices {
             .name("zip-lookup".to_owned())
             .spawn(move || {
                 let res = lookup_us_zip(&zip);
-                if let Ok(ref ok) = res {
-                    if let Ok(mut c) = coords.lock() {
+                if let Ok(ref ok) = res
+                    && let Ok(mut c) = coords.lock() {
                         *c = (ok.lat, ok.lon);
                     }
-                }
                 if let Ok(mut slot) = on_done.lock() {
                     *slot = Some(match res {
                         Ok(r) => r,
@@ -175,6 +190,7 @@ impl NetServices {
 }
 
 /// Background loop syncing SNTP time and polling NWS weather periodically.
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
     let mut last_ntp = Instant::now().checked_sub(NTP_REFRESH_INTERVAL).unwrap_or_else(Instant::now);
     let mut last_weather = Instant::now().checked_sub(WEATHER_REFRESH_INTERVAL).unwrap_or_else(Instant::now);
@@ -182,8 +198,8 @@ fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
 
     loop {
         // 1. Sync SNTP first so the device clock is valid for HTTPS TLS certs.
-        if last_ntp.elapsed() >= NTP_REFRESH_INTERVAL {
-            if let Ok(ntp) = query_sntp() {
+        if last_ntp.elapsed() >= NTP_REFRESH_INTERVAL
+            && let Ok(ntp) = query_sntp() {
                 log::info!(
                     "SNTP synced via {} (offset {:.1}s)",
                     ntp.server,
@@ -194,7 +210,6 @@ fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
                 }
                 last_ntp = Instant::now();
             }
-        }
 
         // 2. Fetch NWS weather.gov if due or if coordinates changed.
         let cur_coords = coords.lock().map(|c| *c).unwrap_or((27.3364, -82.5307));
@@ -287,11 +302,13 @@ fn query_sntp() -> Result<NtpStatus> {
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct PointsResp {
     properties: PointsProps,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct PointsProps {
     #[serde(rename = "forecastHourly")]
     forecast_hourly: String,
@@ -301,27 +318,32 @@ struct PointsProps {
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct RelLocation {
     properties: RelLocationProps,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct RelLocationProps {
     city: String,
     state: String,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct ForecastResp {
     properties: ForecastProps,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct ForecastProps {
     periods: Vec<ForecastPeriod>,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct ForecastPeriod {
     name: String,
     temperature: i32,
@@ -338,6 +360,7 @@ struct ForecastPeriod {
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct HumidityVal {
     value: Option<f32>,
 }
@@ -358,11 +381,13 @@ pub struct ZipLookupResult {
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct ZipResp {
     places: Vec<ZipPlace>,
 }
 
 #[derive(Deserialize)]
+#[cfg(not(target_arch = "wasm32"))]
 struct ZipPlace {
     #[serde(rename = "place name")]
     place_name: String,

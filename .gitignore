@@ -6,3 +6,4 @@
 *.jks
 .DS_Store
 /dist
+.lint-*.log

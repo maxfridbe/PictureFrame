@@ -156,11 +156,10 @@ impl QuickShareService {
 
     /// Accepts or declines the incoming transfer with the given `id`.
     pub fn respond(&self, id: String, accept: bool) {
-        if !accept {
-            if let Ok(mut guard) = self.pending.lock() {
+        if !accept
+            && let Ok(mut guard) = self.pending.lock() {
                 *guard = None;
             }
-        }
         let _ = self.ctrl_tx.send(ControlMsg::Respond { id, accept });
     }
 
@@ -221,11 +220,10 @@ async fn run_quickshare(
                     }
                     Some(ControlMsg::Respond { id, accept }) => {
                         send_consent(&msg_tx, id, accept);
-                        if !accept && user_enabled.load(Ordering::Relaxed) {
-                            if let Ok(guard) = vis_tx.lock() {
+                        if !accept && user_enabled.load(Ordering::Relaxed)
+                            && let Ok(guard) = vis_tx.lock() {
                                 let _ = guard.send(Visibility::Visible);
                             }
-                        }
                     }
                     None => break,
                 }
@@ -340,17 +338,15 @@ fn handle_channel_message(
             }
         }
         State::ReceivingFiles => {
-            if let Some(meta) = msg.meta {
-                if let Ok(mut guard) = pending.lock() {
-                    if let Some(ref mut p) = *guard {
+            if let Some(meta) = msg.meta
+                && let Ok(mut guard) = pending.lock()
+                    && let Some(ref mut p) = *guard {
                         p.receiving = true;
                         p.ack_bytes = meta.ack_bytes;
                         if meta.total_bytes > 0 {
                             p.total_bytes = meta.total_bytes;
                         }
                     }
-                }
-            }
         }
         State::Finished => {
             let received_files = msg
@@ -390,11 +386,10 @@ fn handle_channel_message(
                     if let Ok(mut g) = conv_slot.lock() {
                         *g = None;
                     }
-                    if enabled_clone.load(Ordering::Relaxed) {
-                        if let Ok(guard) = vis_clone.lock() {
+                    if enabled_clone.load(Ordering::Relaxed)
+                        && let Ok(guard) = vis_clone.lock() {
                             let _ = guard.send(Visibility::Visible);
                         }
-                    }
                 });
         }
         State::Disconnected | State::Rejected | State::Cancelled => {
@@ -451,17 +446,15 @@ fn handle_channel_message(
                         if let Ok(mut g) = conv_slot.lock() {
                             *g = None;
                         }
-                        if enabled_clone.load(Ordering::Relaxed) {
-                            if let Ok(guard) = vis_clone.lock() {
+                        if enabled_clone.load(Ordering::Relaxed)
+                            && let Ok(guard) = vis_clone.lock() {
                                 let _ = guard.send(Visibility::Visible);
                             }
-                        }
                     });
-            } else if user_enabled.load(Ordering::Relaxed) {
-                if let Ok(guard) = vis_tx.lock() {
+            } else if user_enabled.load(Ordering::Relaxed)
+                && let Ok(guard) = vis_tx.lock() {
                     let _ = guard.send(Visibility::Visible);
                 }
-            }
         }
         _ => {}
     }

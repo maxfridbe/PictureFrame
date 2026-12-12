@@ -121,11 +121,10 @@ impl WebServer {
     /// Returns the currently active 7-digit pairing request (if unexpired) for on-screen display.
     pub fn pending_pair(&self) -> Option<PendingPair> {
         let mut sh = self.shared.lock().ok()?;
-        if let Some(ref p) = sh.pending_pair {
-            if Instant::now() >= p.expires_at {
+        if let Some(ref p) = sh.pending_pair
+            && Instant::now() >= p.expires_at {
                 sh.pending_pair = None;
             }
-        }
         sh.pending_pair.clone()
     }
 
@@ -396,14 +395,13 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
     let (photo_dir, required_pass, authed_alias) = {
         let sh = shared.lock().unwrap();
         let mut matched_alias: Option<String> = None;
-        if !token_hdr.is_empty() {
-            if let Some(user) = sh.users.iter().find(|u| u.token == token_hdr) {
+        if !token_hdr.is_empty()
+            && let Some(user) = sh.users.iter().find(|u| u.token == token_hdr) {
                 let expected = sign_request(&user.token, method, path_clean, &ts_hdr);
                 if sig_hdr.eq_ignore_ascii_case(&expected) {
                     matched_alias = Some(user.alias.clone());
                 }
             }
-        }
         if matched_alias.is_none() && !sh.password.is_empty() && pass_hdr == sh.password {
             matched_alias = Some("PIN User".to_owned());
         }
@@ -632,8 +630,8 @@ pub(crate) fn import_ics_into_feed(photo_dir: &str, bytes: &[u8]) -> (usize, Vec
                     badge: "calendar".to_owned(),
                 });
             }
-        } else if in_event {
-            if let Some((k, v)) = l.split_once(':') {
+        } else if in_event
+            && let Some((k, v)) = l.split_once(':') {
                 let key = k.split(';').next().unwrap_or("").to_ascii_uppercase();
                 let val = v
                     .replace("\\n", " ")
@@ -651,7 +649,6 @@ pub(crate) fn import_ics_into_feed(photo_dir: &str, bytes: &[u8]) -> (usize, Vec
                     _ => {}
                 }
             }
-        }
     }
 
     let mut feed = load_feed(photo_dir);

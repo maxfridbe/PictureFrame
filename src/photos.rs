@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 use std::time::UNIX_EPOCH;
 use crate::time::Instant;
@@ -201,11 +202,10 @@ impl PhotoQueue {
                 break;
             }
         }
-        if let Some(path) = target {
-            if fs::remove_file(&path).is_ok() {
+        if let Some(path) = target
+            && fs::remove_file(&path).is_ok() {
                 deleted = true;
             }
-        }
         self.paths
             .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
         if !self.paths.is_empty() {
@@ -384,9 +384,9 @@ fn decode_and_prepare(path: &Path, thumb_dir: &Path) -> Result<DecodedPhoto> {
         .or_else(|| read_file_mtime_date(path));
 
     let cache_path = thumb_cache_path(thumb_dir, path);
-    if let Some(ref cp) = cache_path {
-        if cp.is_file() {
-            if let Ok(cached_img) = image::open(cp) {
+    if let Some(ref cp) = cache_path
+        && cp.is_file()
+            && let Ok(cached_img) = image::open(cp) {
                 let rgba_img = cached_img.to_rgba8();
                 let (width, height) = rgba_img.dimensions();
                 log::info!(
@@ -402,8 +402,6 @@ fn decode_and_prepare(path: &Path, thumb_dir: &Path) -> Result<DecodedPhoto> {
                     camera_model,
                 });
             }
-        }
-    }
 
     let oriented = decode_any_image(path, orientation)?;
     let resized = if oriented.width() > MAX_DECODE_DIM || oriented.height() > MAX_DECODE_DIM {
@@ -484,11 +482,10 @@ pub(crate) fn decode_any_image(path: &Path, orientation: u32) -> Result<DynamicI
     if matches!(ext.as_str(), "dng" | "arw" | "cr2" | "nef" | "orf" | "raf" | "rw2") {
         let bytes =
             fs::read(path).with_context(|| format!("failed to read RAW {}", path.display()))?;
-        if let Some(jpeg_slice) = extract_largest_embedded_jpeg(&bytes) {
-            if let Ok(img) = image::load_from_memory_with_format(jpeg_slice, image::ImageFormat::Jpeg) {
+        if let Some(jpeg_slice) = extract_largest_embedded_jpeg(&bytes)
+            && let Ok(img) = image::load_from_memory_with_format(jpeg_slice, image::ImageFormat::Jpeg) {
                 return Ok(apply_exif_orientation(img, orientation));
             }
-        }
         // Fallback to TIFF decoder (DNG is TIFF-based).
         if let Ok(img) = image::load_from_memory(&bytes) {
             return Ok(apply_exif_orientation(img, orientation));

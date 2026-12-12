@@ -184,7 +184,7 @@ impl SettingsUiState {
             let count = count_images_shallow(&p);
             dirs.push((name.to_owned(), p, count));
         }
-        dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        dirs.sort_by_key(|a| a.0.to_lowercase());
         self.browse_entries = dirs;
     }
 }
@@ -304,12 +304,11 @@ impl HoldDetector {
 
     /// Returns `true` once when the press duration crosses [`LONG_PRESS_DURATION`] without dragging.
     pub fn poll_triggered(&mut self) -> bool {
-        if let Some(start) = self.down_at {
-            if !self.triggered && !self.dragged && start.elapsed() >= LONG_PRESS_DURATION {
+        if let Some(start) = self.down_at
+            && !self.triggered && !self.dragged && start.elapsed() >= LONG_PRESS_DURATION {
                 self.triggered = true;
                 return true;
             }
-        }
         false
     }
 
@@ -789,12 +788,11 @@ fn draw_tab_slideshow(
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            if let Some(parent) = ui_state.browse_dir.parent().map(Path::to_path_buf) {
-                if flat_btn(ui, &format!("{}  Up", icons::BACK), BG_CONTROL, 100.0, 38.0) {
+            if let Some(parent) = ui_state.browse_dir.parent().map(Path::to_path_buf)
+                && flat_btn(ui, &format!("{}  Up", icons::BACK), BG_CONTROL, 100.0, 38.0) {
                     ui_state.browse_dir = parent;
                     ui_state.refresh_dir();
                 }
-            }
             if flat_btn(
                 ui,
                 &format!("{}  Use This Folder", icons::CHECK),

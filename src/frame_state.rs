@@ -5,7 +5,6 @@
 //! entry points. GL/EGL objects (`egl`, `display`, `surface`, `gl`, painters)
 //! stay platform-side and are NOT part of this struct.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use crate::time::Instant;
 
@@ -88,17 +87,23 @@ pub(crate) struct FrameState {
     pub zip_result_slot: Arc<Mutex<Option<ZipLookupResult>>>,
     pub hud_toast: Option<(String, Instant)>,
     pub raw_input: egui::RawInput,
+    /// Android multi-touch pinch state; read/written only by `android_main`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub prev_pinch_dist: Option<f32>,
+    /// Set by `android_main` (`PollEvent::Destroy`); checked only there.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub should_quit: bool,
 
     pub start_time: Instant,
+    /// Only read by the native entry loops (`android_main`, Linux, web tick).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub last_tick: Instant,
 }
 
 impl FrameState {
     /// Builds the shared frame state from the config directory.
-    pub fn new(config_dir: &PathBuf) -> Self {
-        let mut cfg = FrameConfig::load(config_dir);
+    pub fn new(config_dir: &std::path::Path) -> Self {
+        let cfg = FrameConfig::load(config_dir);
         let draft_cfg = cfg.clone();
 
         let egui_ctx = egui::Context::default();

@@ -23,6 +23,7 @@ pub struct PendingPair {
 
 /// Events the portal would emit (never produced on web).
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum WebEvent {
     /// A new photo was uploaded and should be displayed immediately.
     ShowPhoto(PathBuf),
@@ -66,6 +67,9 @@ impl WebServer {
     pub fn pending_pair(&self) -> Option<PendingPair> {
         None
     }
+
+    /// No-op on web (no pairing in a browser).
+    pub fn clear_pending_pair(&self) {}
 
     /// Always `None` on web.
     pub fn try_recv(&self) -> Option<WebEvent> {

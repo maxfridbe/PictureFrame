@@ -23,9 +23,6 @@ use crate::pointer::PointerPhase;
 use crate::renderer::SlideRenderer;
 use crate::ui::UiAction;
 
-/// Target frame interval (~16 ms), matching the other entry points.
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-
 struct WebApp {
     st: FrameState,
     gfx: Gfx,
@@ -43,13 +40,11 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     // screenshotted (console_error_panic_hook alone is invisible in tests).
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}");
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(el) = document.get_element_by_id("err") {
-                    let _ = el.set_text_content(Some(&msg));
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(el) = document.get_element_by_id("err") {
+                    el.set_text_content(Some(&msg));
                 }
-            }
-        }
         eprintln!("{msg}");
     }));
 
@@ -73,9 +68,12 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         .get_context("webgl2")?
         .ok_or("no webgl2 context")?
         .dyn_into::<WebGl2RenderingContext>()?;
-    let glow_ctx = std::sync::Arc::new(unsafe {
-        glow::Context::from_webgl2_context(gl.clone().unchecked_into())
-    });
+    // WebGL2 is single-threaded in the browser; the non-Send glow context is
+    // only ever used from this thread.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let glow_ctx = std::sync::Arc::new(glow::Context::from_webgl2_context(
+        gl.clone().unchecked_into(),
+    ));
 
     let mut gfx = Gfx::new();
     gfx.width = canvas.width() as i32;
@@ -103,7 +101,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     // Dummy config dir: std::fs fails silently on wasm, FrameConfig::load
     // falls back to defaults (localStorage persistence is step 4c).
     let config_dir = std::path::PathBuf::from(".");
-    let mut st = FrameState::new(&config_dir);
+    let st = FrameState::new(&config_dir);
 
     let mut app = WebApp {
         st,
@@ -187,11 +185,10 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
     // No sleep on web: requestAnimationFrame paces the loop (~16 ms).
 
     // Schedule the next frame.
-    if let Some(window) = web_sys::window() {
-        if let Some(raf) = &app._raf {
+    if let Some(window) = web_sys::window()
+        && let Some(raf) = &app._raf {
             let _ = window.request_animation_frame(raf.as_ref().unchecked_ref());
         }
-    }
 }
 
 fn attach_mouse_listeners(window: &Window, canvas: &HtmlCanvasElement, st: &mut FrameState) {
@@ -206,8 +203,7 @@ fn attach_mouse_listeners(window: &Window, canvas: &HtmlCanvasElement, st: &mut 
         let width = canvas.width() as i32;
         let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             let rect = match e.target()
-                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                .and_then(|el| Some(el.get_bounding_client_rect()))
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
             {
                 Some(r) => r,
                 None => return,
@@ -232,8 +228,7 @@ fn attach_mouse_listeners(window: &Window, canvas: &HtmlCanvasElement, st: &mut 
         let width = canvas.width() as i32;
         let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             let rect = match e.target()
-                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                .and_then(|el| Some(el.get_bounding_client_rect()))
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
             {
                 Some(r) => r,
                 None => return,

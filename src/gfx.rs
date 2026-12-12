@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::renderer::{Slide, SlideRenderer};
+use crate::renderer::SlideRenderer;
 
 /// GL-side render state, created once the EGL surface exists.
 pub(crate) struct Gfx {
@@ -27,15 +27,6 @@ impl Gfx {
             clock_painter: None,
             width: 1920,
             height: 1080,
-        }
-    }
-
-    /// Destroys any still-live slide textures using the current GL context.
-    pub fn cleanup_slides(&mut self, mut a: Option<Slide>, mut b: Option<Slide>, mut c: Option<Slide>, mut d: Option<Slide>) {
-        if let Some(g) = self.gl.as_ref() {
-            for mut s in [a.take(), b.take(), c.take(), d.take()].into_iter().flatten() {
-                s.destroy(g);
-            }
         }
     }
 }

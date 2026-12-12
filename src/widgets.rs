@@ -494,11 +494,14 @@ impl WidgetState {
     }
 
     /// Returns whether the fullscreen GOES East satellite inspector is currently open.
+    /// Only the Android multi-touch pinch path uses this.
+    #[cfg(target_os = "android")]
     pub fn is_goes_inspector_open(&self) -> bool {
         self.goes_inspector.open
     }
 
     /// Applies a 2-finger pinch zoom factor to the fullscreen GOES East inspector.
+    #[cfg(target_os = "android")]
     pub fn apply_goes_pinch(&mut self, factor: f32) {
         self.goes_inspector.apply_pinch(factor);
     }
@@ -594,13 +597,12 @@ impl WidgetState {
         if self.drag_active_key.is_some() {
             return true;
         }
-        if let (Some(key), Some(start)) = (self.drag_hold_key.clone(), self.drag_hold_start) {
-            if start.elapsed() >= WIDGET_DRAG_HOLD {
+        if let (Some(key), Some(start)) = (self.drag_hold_key.clone(), self.drag_hold_start)
+            && start.elapsed() >= WIDGET_DRAG_HOLD {
                 self.drag_active_key = Some(key);
                 self.drag_current_pos = Some(self.drag_hold_origin);
                 return true;
             }
-        }
         false
     }
 
@@ -627,14 +629,12 @@ impl WidgetState {
 
         if let Ok(meta) = fs::metadata(&self.feed_path) {
             let mtime = meta.modified().ok();
-            if mtime != self.last_mtime {
-                if let Ok(raw) = fs::read_to_string(&self.feed_path) {
-                    if let Ok(parsed) = serde_json::from_str::<WidgetFeed>(&raw) {
+            if mtime != self.last_mtime
+                && let Ok(raw) = fs::read_to_string(&self.feed_path)
+                    && let Ok(parsed) = serde_json::from_str::<WidgetFeed>(&raw) {
                         self.feed = parsed;
                         self.last_mtime = mtime;
                     }
-                }
-            }
         }
     }
 
@@ -721,18 +721,16 @@ impl WidgetState {
         }
 
         // Render incoming Android Quick Share consent / progress modal in any display mode.
-        if let Some(qs) = pending_quickshare {
-            if let Some(qs_action) = draw_quickshare_overlay(ctx, qs) {
+        if let Some(qs) = pending_quickshare
+            && let Some(qs_action) = draw_quickshare_overlay(ctx, qs) {
                 return qs_action;
             }
-        }
 
         // Render the 7-digit Web Portal pairing PIN overlay in any display mode.
-        if let Some(pp) = pending_pair {
-            if draw_pairing_pin_overlay(ctx, pp) {
+        if let Some(pp) = pending_pair
+            && draw_pairing_pin_overlay(ctx, pp) {
                 return WidgetAction::DenyPair;
             }
-        }
 
         // Register movable clock hitbox in Photo+Time mode too (so user can 3s-hold drag the clock).
         if display_mode == DisplayMode::PhotoAndTime {
@@ -1962,14 +1960,13 @@ impl WidgetState {
                 &mut self.feed.upcoming,
                 now_local,
             );
-            if changed {
-                if let Ok(json) = serde_json::to_string_pretty(&self.feed) {
+            if changed
+                && let Ok(json) = serde_json::to_string_pretty(&self.feed) {
                     let _ = fs::write(&self.feed_path, json);
                     self.last_mtime = fs::metadata(&self.feed_path)
                         .ok()
                         .and_then(|m| m.modified().ok());
                 }
-            }
         }
 
         action
@@ -1981,8 +1978,8 @@ impl WidgetState {
             .qr_cache
             .as_ref()
             .is_none_or(|(cached_url, _, _)| cached_url != url);
-        if need_regen {
-            if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+        if need_regen
+            && let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
                 let w = code.width();
                 let bits: Vec<bool> = code
                     .to_colors()
@@ -1991,7 +1988,6 @@ impl WidgetState {
                     .collect();
                 self.qr_cache = Some((url.to_owned(), w, bits));
             }
-        }
         let Some((_, mod_w, ref bits)) = self.qr_cache else {
             return;
         };
@@ -2768,22 +2764,20 @@ fn read_system_metrics() -> SystemMetrics {
                 {
                     m.mem_total_mb = kb / 1024;
                 }
-            } else if let Some(val) = line.strip_prefix("MemAvailable:") {
-                if let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            } else if let Some(val) = line.strip_prefix("MemAvailable:")
+                && let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
                 {
                     m.mem_free_mb = kb / 1024;
                 }
-            }
         }
     }
-    if let Ok(raw) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp") {
-        if let Ok(milli_c) = raw.trim().parse::<f32>() {
+    if let Ok(raw) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+        && let Ok(milli_c) = raw.trim().parse::<f32>() {
             m.cpu_temp_c = Some(if milli_c > 200.0 {
                 milli_c / 1000.0
             } else {
                 milli_c
             });
         }
-    }
     m
 }

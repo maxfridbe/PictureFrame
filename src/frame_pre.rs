@@ -17,7 +17,7 @@ use crate::photos::DecodeSlot;
 use crate::ui::OverlayMode;
 use crate::alog;
 
-use crate::frame_state::{FrameState, SwipeAnim, SwipeCommit};
+use crate::frame_state::{FrameState, SwipeCommit};
 use crate::{quickshare, webserver};
 
 impl FrameState {
@@ -51,8 +51,8 @@ impl FrameState {
                     self.pending_curr = None;
                     self.pending_next = None;
                     self.pending_prev = None;
-                    if surface_ready {
-                        if let Some(g) = gfx.gl.as_ref() {
+                    if surface_ready
+                        && let Some(g) = gfx.gl.as_ref() {
                             if let Some(s) = self.next_slide.take() {
                                 s.destroy(g);
                             }
@@ -60,7 +60,6 @@ impl FrameState {
                                 s.destroy(g);
                             }
                         }
-                    }
                     self.need_curr_reload = true;
                 }
                 webserver::WebEvent::UpdateEvents(items) => {
@@ -71,7 +70,7 @@ impl FrameState {
                     alog(&format!("Web portal authorized users updated ({})", users.len()));
                     self.cfg.authorized_users = users.clone();
                     self.draft_cfg.authorized_users = users;
-                    self.cfg.save(&config_dir);
+                    self.cfg.save(config_dir);
                 }
             }
         }
@@ -88,8 +87,8 @@ impl FrameState {
                     self.pending_curr = None;
                     self.pending_next = None;
                     self.pending_prev = None;
-                    if surface_ready {
-                        if let Some(g) = gfx.gl.as_ref() {
+                    if surface_ready
+                        && let Some(g) = gfx.gl.as_ref() {
                             if let Some(s) = self.outgoing.take() {
                                 s.destroy(g);
                             }
@@ -100,7 +99,6 @@ impl FrameState {
                                 s.destroy(g);
                             }
                         }
-                    }
                     if let Some(s) = self.current.as_mut() {
                         s.elapsed = 0.0;
                     }
@@ -113,8 +111,8 @@ impl FrameState {
                     alog(&format!("Quick Share imported {added} calendar event(s)"));
                     let first_ev = events.first().cloned();
                     self.widget_state.set_upcoming_events(events);
-                    if added > 0 {
-                        if let Some(ev) = first_ev {
+                    if added > 0
+                        && let Some(ev) = first_ev {
                             let snap = self.net_services.snapshot();
                             self.widget_state.open_calendar_to_event(
                                 &ev.when,
@@ -123,7 +121,6 @@ impl FrameState {
                                 &snap,
                             );
                         }
-                    }
                     self.hud_toast = Some((
                         format!("Calendar +{added} event(s)"),
                         Instant::now(),
@@ -133,8 +130,8 @@ impl FrameState {
         }
 
         // Poll completed async ZIP lookup result.
-        if let Ok(mut slot) = self.zip_result_slot.lock() {
-            if let Some(z) = slot.take() {
+        if let Ok(mut slot) = self.zip_result_slot.lock()
+            && let Some(z) = slot.take() {
                 self.ui_state.zip_status = z.label.clone();
                 if z.ok {
                     self.cfg.weather_lat = z.lat;
@@ -143,10 +140,9 @@ impl FrameState {
                     self.draft_cfg.weather_lat = z.lat;
                     self.draft_cfg.weather_lon = z.lon;
                     self.draft_cfg.tz_offset_hours = z.tz_offset;
-                    self.cfg.save(&config_dir);
+                    self.cfg.save(config_dir);
                 }
             }
-        }
 
         // Collect completed background decodes into their respective slots.
         if let Some((slot, decoded_res)) = self.queue.try_recv() {
@@ -170,8 +166,8 @@ impl FrameState {
         }
 
         // Upload any pending decoded photos to GL textures ONLY while EGL surface is bound.
-        if surface_ready {
-            if let Some(g) = gfx.gl.as_ref() {
+        if surface_ready
+            && let Some(g) = gfx.gl.as_ref() {
                 if let Some(decoded) = self.pending_curr.take() {
                     match Slide::from_decoded(g, decoded, self.cfg.motion) {
                         Ok(s) => {
@@ -204,7 +200,6 @@ impl FrameState {
                     }
                 }
             }
-        }
 
         // Keep prev, self.current, and next slots continuously pre-decoded in the background.
         if !self.queue.is_decoding() && !self.queue.is_empty() {
@@ -221,17 +216,16 @@ impl FrameState {
         let live_drag = self.hold.live_drag_dx();
         if live_drag.is_some() {
             self.swipe_anim = None;
-            if let (Some(old), Some(g)) = (self.outgoing.take(), gfx.gl.as_ref()) {
-                if surface_ready {
+            if let (Some(old), Some(g)) = (self.outgoing.take(), gfx.gl.as_ref())
+                && surface_ready {
                     old.destroy(g);
                 }
-            }
         } else if let Some(mut anim) = self.swipe_anim {
             anim.elapsed += dt;
             if anim.is_done() {
                 self.swipe_anim = None;
-                if surface_ready {
-                    if let Some(g) = gfx.gl.as_ref() {
+                if surface_ready
+                    && let Some(g) = gfx.gl.as_ref() {
                         match anim.commit {
                             SwipeCommit::Next => {
                                 if let Some(old_out) = self.outgoing.take() {
@@ -272,7 +266,6 @@ impl FrameState {
                             SwipeCommit::None => {}
                         }
                     }
-                }
             } else {
                 self.swipe_anim = Some(anim);
             }
@@ -292,11 +285,10 @@ impl FrameState {
             if let Some(prev) = self.outgoing.as_mut() {
                 prev.elapsed += dt;
                 self.fade_elapsed += dt;
-                if self.fade_elapsed >= self.cfg.transition_secs {
-                    if let (Some(old), Some(g)) = (self.outgoing.take(), gfx.gl.as_ref()) {
+                if self.fade_elapsed >= self.cfg.transition_secs
+                    && let (Some(old), Some(g)) = (self.outgoing.take(), gfx.gl.as_ref()) {
                         old.destroy(g);
                     }
-                }
             }
             // Auto-advance via smooth move-fade when slide duration elapses.
             if self.outgoing.is_none()
@@ -304,8 +296,7 @@ impl FrameState {
                 && self.current
                     .as_ref()
                     .is_some_and(|s| s.elapsed >= self.cfg.slide_secs)
-            {
-                if let Some(g) = gfx.gl.as_ref() {
+                && let Some(g) = gfx.gl.as_ref() {
                     if let Some(old_prev) = self.prev_slide.take() {
                         old_prev.destroy(g);
                     }
@@ -319,7 +310,6 @@ impl FrameState {
                     self.pending_prev = None;
                     self.queue.advance_index();
                 }
-            }
         }        carousel_offset
     }
 }

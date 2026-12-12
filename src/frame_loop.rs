@@ -14,7 +14,7 @@ use crate::gfx::Gfx;
 use crate::icons;
 use crate::net_services::NetSnapshot;
 use crate::quickshare::{ConversionStatus, PendingQuickShare};
-use crate::renderer::{CARD_GAP_PX, CLOCK_FBO_H, CLOCK_FBO_W, Slide};
+use crate::renderer::{CARD_GAP_PX, CLOCK_FBO_H, CLOCK_FBO_W};
 use crate::ui::{GestureEvent, StatusSnapshot, UiAction, draw_overlay};
 use crate::webserver::PendingPair;
 use crate::widgets::{LEFT_MARGIN, WidgetAction, draw_inverted_clock, draw_styled_clock};
@@ -104,8 +104,8 @@ impl FrameState {
             .get("clock")
             .map(|p| (p[0], p[1]))
             .unwrap_or((LEFT_MARGIN, default_clock_y));
-        if show_clock && self.cfg.clock_style == crate::config::ClockStyle::Invert {
-            if let Some(cp) = gfx.clock_painter.as_mut() {
+        if show_clock && self.cfg.clock_style == crate::config::ClockStyle::Invert
+            && let Some(cp) = gfx.clock_painter.as_mut() {
                 let clock_input = egui::RawInput {
                     time: Some(self.start_time.elapsed().as_secs_f64()),
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -133,7 +133,6 @@ impl FrameState {
                     cp.free_texture(*id);
                 }
             }
-        }
 
         // Expire the 1-second translucent HUD toast (Pause/Play feedback).
         if self
@@ -194,10 +193,7 @@ impl FrameState {
                 None
             };
 
-            let show_clock = show_clock;
-            let clock_x = clock_x;
-            let clock_y = clock_y;
-            let inputs_modal = inputs.modal_open;
+            let _inputs_modal = inputs.modal_open;
             let pending_pair = inputs.pending_pair.as_ref();
             let pending_quickshare = inputs.pending_quickshare.as_ref();
             let quickshare_converting = inputs.quickshare_converting.as_ref();
@@ -243,8 +239,8 @@ impl FrameState {
                         quickshare_converting,
                     );
                 }
-                if self.overlay_mode == crate::ui::OverlayMode::Hidden {
-                    if let Some((ref label, started)) = self.hud_toast {
+                if self.overlay_mode == crate::ui::OverlayMode::Hidden
+                    && let Some((ref label, started)) = self.hud_toast {
                         let frac =
                             1.0 - (started.elapsed().as_secs_f32()).clamp(0.0, 1.0);
                         let bg_a = (155.0 * frac) as u8;
@@ -277,7 +273,6 @@ impl FrameState {
                                     });
                             });
                     }
-                }
                 ui_action = draw_overlay(
                     ctx,
                     &mut self.overlay_mode,
@@ -347,7 +342,9 @@ impl FrameState {
                 WidgetAction::WidgetMoved => {
                     self.cfg.save(config_dir);
                 }
-                WidgetAction::DenyPair => {}
+                WidgetAction::DenyPair => {
+                    self.web_server.clear_pending_pair();
+                }
                 WidgetAction::AcceptQuickShare(ref id) => {
                     self.quickshare.respond(id.clone(), true);
                 }
@@ -358,8 +355,8 @@ impl FrameState {
         }
 
         let stride_px = width.max(1) as f32 + CARD_GAP_PX;
-        if ui_action == UiAction::None && widget_action == WidgetAction::None {
-            if let Some(gev) = inputs.pending_gesture {
+        if ui_action == UiAction::None && widget_action == WidgetAction::None
+            && let Some(gev) = inputs.pending_gesture {
                 match gev {
                     GestureEvent::SwipeLeft(dx) => {
                         crate::alog("Gesture: SwipeLeft -> Card Next");
@@ -410,7 +407,6 @@ impl FrameState {
                     GestureEvent::Tap => {}
                 }
             }
-        }
 
         Some(ui_action)
     }

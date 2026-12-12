@@ -102,27 +102,24 @@ fn mdns_loop(enabled: Arc<AtomicBool>, slug: Arc<Mutex<String>>) {
             .map(|g| g.clone())
             .unwrap_or_else(|| "pictureframe".to_owned());
 
-        if just_enabled || last_announce.elapsed() >= ANNOUNCE_INTERVAL {
-            if let Some(ip) = local_ipv4() {
+        if (just_enabled || last_announce.elapsed() >= ANNOUNCE_INTERVAL)
+            && let Some(ip) = local_ipv4() {
                 let pkt = build_mdns_response(ip, &cur_slug);
                 let _ = sock.send_to(&pkt, dest);
                 last_announce = Instant::now();
             }
-        }
 
         // Answer incoming mDNS queries mentioning `<slug>` or `_adb`.
-        if let Ok((n, _src)) = sock.recv_from(&mut buf) {
-            if n >= 12 {
+        if let Ok((n, _src)) = sock.recv_from(&mut buf)
+            && n >= 12 {
                 let flags = u16::from_be_bytes([buf[2], buf[3]]);
                 let is_query = (flags & 0x8000) == 0;
-                if is_query && query_matches_us(&buf[12..n], &cur_slug) {
-                    if let Some(ip) = local_ipv4() {
+                if is_query && query_matches_us(&buf[12..n], &cur_slug)
+                    && let Some(ip) = local_ipv4() {
                         let pkt = build_mdns_response(ip, &cur_slug);
                         let _ = sock.send_to(&pkt, dest);
                     }
-                }
             }
-        }
     }
 }
 

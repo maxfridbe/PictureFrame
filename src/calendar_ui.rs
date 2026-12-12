@@ -108,11 +108,10 @@ pub fn parse_event_datetime(
 
     // ISO YYYY-MM-DD anywhere in string.
     for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
-            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
+        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-'
+            && let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
                 return Some((d, time_opt));
             }
-        }
     }
 
     // Month name + day number (e.g., "Dec 12", "Oct 17", "August 23").
@@ -136,9 +135,9 @@ pub fn parse_event_datetime(
         .collect();
     for (i, tok) in tokens.iter().enumerate() {
         for &(m_prefix, m_num) in &months {
-            if tok.starts_with(m_prefix) && i + 1 < tokens.len() {
-                if let Ok(day) = tokens[i + 1].parse::<u32>() {
-                    if (1..=31).contains(&day) {
+            if tok.starts_with(m_prefix) && i + 1 < tokens.len()
+                && let Ok(day) = tokens[i + 1].parse::<u32>()
+                    && (1..=31).contains(&day) {
                         // Optional explicit year right after day.
                         let year = tokens
                             .get(i + 2)
@@ -161,16 +160,14 @@ pub fn parse_event_datetime(
                             return Some((d, time_opt));
                         }
                     }
-                }
-            }
         }
     }
 
     // Numeric MM/DD(/YYYY).
     for tok in lower.split_whitespace() {
         let parts: Vec<&str> = tok.split('/').collect();
-        if parts.len() >= 2 {
-            if let (Ok(m), Ok(d)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+        if parts.len() >= 2
+            && let (Ok(m), Ok(d)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
                 let y = parts
                     .get(2)
                     .and_then(|s| s.parse::<i32>().ok())
@@ -180,7 +177,6 @@ pub fn parse_event_datetime(
                     return Some((date, time_opt));
                 }
             }
-        }
     }
 
     None
@@ -203,9 +199,9 @@ fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
             } else {
                 (rest, None)
             };
-            if let (Ok(mut h), Ok(m)) = (h_s.parse::<u32>(), m_s.parse::<u32>()) {
-                if m < 60 && h <= 23 {
-                    let ampm = inline_ampm.or_else(|| match next {
+            if let (Ok(mut h), Ok(m)) = (h_s.parse::<u32>(), m_s.parse::<u32>())
+                && m < 60 && h <= 23 {
+                    let ampm = inline_ampm.or(match next {
                         "am" => Some(false),
                         "pm" => Some(true),
                         _ => None,
@@ -219,13 +215,12 @@ fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
                     }
                     return Some((h, m));
                 }
-            }
         }
         // Case 2: "4pm" / "4am" or "4" followed by "pm"/"am"
         if let Some(s) = tok.strip_suffix("am").or_else(|| tok.strip_suffix("pm")) {
             let is_pm = tok.ends_with("pm");
-            if let Ok(mut h) = s.parse::<u32>() {
-                if (1..=12).contains(&h) {
+            if let Ok(mut h) = s.parse::<u32>()
+                && (1..=12).contains(&h) {
                     if is_pm && h < 12 {
                         h += 12;
                     } else if !is_pm && h == 12 {
@@ -233,10 +228,9 @@ fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
                     }
                     return Some((h, 0));
                 }
-            }
-        } else if matches!(next, "am" | "pm") {
-            if let Ok(mut h) = tok.parse::<u32>() {
-                if (1..=12).contains(&h) {
+        } else if matches!(next, "am" | "pm")
+            && let Ok(mut h) = tok.parse::<u32>()
+                && (1..=12).contains(&h) {
                     if next == "pm" && h < 12 {
                         h += 12;
                     } else if next == "am" && h == 12 {
@@ -244,8 +238,6 @@ fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
                     }
                     return Some((h, 0));
                 }
-            }
-        }
     }
     None
 }

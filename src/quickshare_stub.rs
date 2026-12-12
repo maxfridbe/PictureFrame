@@ -44,6 +44,7 @@ pub struct ConversionStatus {
 
 /// Events Quick Share would emit (never produced on web).
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum QuickShareEvent {
     /// An optimized JPEG photo was saved into the photo directory and is ready to display.
     PhotoReceived(PathBuf),

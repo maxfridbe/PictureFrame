@@ -3,8 +3,9 @@
 //! Persistent slideshow configuration for the picture frame application.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +118,8 @@ pub enum BootTheme {
 
 impl BootTheme {
     /// Returns the lowercase directory name under `/sdcard/BootThemes/`.
+    /// Only the Android boot-theme applier uses this.
+    #[cfg(target_os = "android")]
     pub fn slug(self) -> &'static str {
         match self {
             Self::Goldberg => "goldberg",
@@ -418,7 +421,9 @@ impl FrameConfig {
     }
 
     /// Returns the JSON config path inside the provided base directory.
-    pub fn file_path(base_dir: &PathBuf) -> PathBuf {
+    /// Web has no filesystem; config lives in `localStorage`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_path(base_dir: &std::path::Path) -> PathBuf {
         base_dir.join("frame_viewer_config.json")
     }
 
@@ -427,7 +432,7 @@ impl FrameConfig {
     /// On wasm32 the filesystem is unavailable, so the same pretty JSON is
     /// persisted in `localStorage` under key `"frame_viewer_config"`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn load(base_dir: &PathBuf) -> Self {
+    pub fn load(base_dir: &std::path::Path) -> Self {
         let path = Self::file_path(base_dir);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
@@ -439,7 +444,7 @@ impl FrameConfig {
 
     /// Loads configuration from `localStorage` on wasm32.
     #[cfg(target_arch = "wasm32")]
-    pub fn load(_base_dir: &PathBuf) -> Self {
+    pub fn load(_base_dir: &std::path::Path) -> Self {
         let Some(raw) = crate::web_storage::get(CONFIG_STORAGE_KEY) else {
             return Self::default();
         };

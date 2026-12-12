@@ -19,7 +19,12 @@ pub use linux_main::run_linux;
 mod mdns;
 #[cfg(not(target_arch = "wasm32"))]
 mod mdns;
+// On wasm32 the native-only halves of these service modules (ureq/threads/
+// AAudio/EXIF fs decoding) are dead until the web fetch/IndexedDB/audio
+// seams land (steps 5-7 of docs/porting-plan.md).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod net_services;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod photos;
 mod pointer;
 #[cfg(target_arch = "wasm32")]
@@ -27,8 +32,10 @@ mod pointer;
 mod quickshare;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickshare;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod radio;
 mod renderer;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod techhurts;
 mod time;
 mod ui;
@@ -43,11 +50,8 @@ mod web_main;
 mod web_storage;
 mod widgets;
 
-use std::ffi::{CString, c_void};
-use std::path::PathBuf;
-use std::sync::Arc;
+#[cfg(target_os = "android")]
 use std::time::Duration;
-use crate::time::Instant;
 
 #[cfg(target_os = "android")]
 use android_activity::input::{InputEvent, MotionAction};
@@ -56,31 +60,43 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use khronos_egl as egl;
 
-use crate::config::{BootTheme, ClockStyle, DisplayMode, FrameConfig};
+#[cfg(target_os = "android")]
+use std::ffi::{CString, c_void};
+#[cfg(target_os = "android")]
+use std::path::PathBuf;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+#[cfg(target_os = "android")]
+use crate::time::Instant;
+
+#[cfg(target_os = "android")]
+use crate::config::BootTheme;
+#[cfg(target_os = "android")]
 use crate::frame_state::{SwipeAnim, SwipeCommit};
+#[cfg(target_os = "android")]
 use crate::net_services::{NetServices, ZipLookupResult};
+#[cfg(target_os = "android")]
 use crate::photos::{DecodeSlot, DecodedPhoto, PhotoQueue};
+#[cfg(target_os = "android")]
 use crate::radio::{AlarmRinger, RadioPlayer};
+#[cfg(target_os = "android")]
 use crate::renderer::{CARD_GAP_PX, CLOCK_FBO_H, CLOCK_FBO_W, Slide, SlideRenderer};
-use crate::ui::{
-    GestureEvent, HoldDetector, OverlayMode, SettingsUiState, StatusSnapshot, UiAction,
-    draw_overlay,
-};
-use crate::widgets::{
-    LEFT_MARGIN, WidgetAction, WidgetState, draw_inverted_clock, draw_styled_clock,
-};
+#[cfg(target_os = "android")]
+use crate::ui::{GestureEvent, OverlayMode, UiAction};
+#[cfg(target_os = "android")]
+use crate::widgets::{WidgetState, WidgetAction};
 
 /// Target frame interval for smooth 60 FPS animations (~16 ms).
+#[cfg(target_os = "android")]
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// `RTLD_NOW` flag passed to `dlopen` when resolving GLES 2.0 symbols.
+#[cfg(target_os = "android")]
 const RTLD_NOW: std::os::raw::c_int = 2;
 
 /// Android log priority for INFO messages (`ANDROID_LOG_INFO`).
+#[cfg(target_os = "android")]
 const ANDROID_LOG_INFO: i32 = 4;
-
-/// Duration of the card-swipe settle animation in seconds.
-const SWIPE_ANIM_SECS: f32 = 0.24;
 
 #[cfg(target_os = "android")]
 unsafe extern "C" {
@@ -115,8 +131,10 @@ pub(crate) fn alog(msg: &str) {
 }
 
 /// Minimal `log::Log` bridge forwarding crate logs into Android logcat.
+#[cfg(target_os = "android")]
 struct AndroidLogger;
 
+#[cfg(target_os = "android")]
 impl log::Log for AndroidLogger {
     fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
         true
@@ -129,6 +147,7 @@ impl log::Log for AndroidLogger {
     fn flush(&self) {}
 }
 
+#[cfg(target_os = "android")]
 static LOGGER: AndroidLogger = AndroidLogger;
 
 /// Embedded Nerd Font providing crisp icon glyphs across all menus and widgets.
@@ -151,6 +170,7 @@ fn install_nerd_font(ctx: &egui::Context) {
 }
 
 /// Applies the selected boot splash and boot animation theme from `/sdcard/BootThemes/<slug>/`.
+#[cfg(target_os = "android")]
 fn apply_boot_theme_async(theme: BootTheme) {
     let slug = theme.slug();
     let _ = std::thread::Builder::new()
@@ -181,6 +201,7 @@ fn apply_boot_theme_async(theme: BootTheme) {
 }
 
 /// Sets the Android screen brightness (`25..=255`) asynchronously via `su`.
+#[cfg(target_os = "android")]
 fn set_screen_brightness_async(val: u8) {
     let _ = std::thread::Builder::new()
         .name("brightness-set".to_owned())
@@ -195,6 +216,7 @@ fn set_screen_brightness_async(val: u8) {
 }
 
 /// Enables or disables TCP ADB debugging (`:5555`) asynchronously via `su`.
+#[cfg(target_os = "android")]
 fn set_adb_debug_async(enabled: bool) {
     let _ = std::thread::Builder::new()
         .name("adb-debug-toggle".to_owned())
@@ -212,6 +234,7 @@ fn set_adb_debug_async(enabled: bool) {
 }
 
 /// Tells the Frame 159K Launcher's floating left navigation bar to hide or show.
+#[cfg(target_os = "android")]
 fn set_launcher_overlay_visible(visible: bool) {
     let val = if visible { "true" } else { "false" };
     let _ = std::thread::Builder::new()
