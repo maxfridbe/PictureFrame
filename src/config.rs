@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 /// Default directory scanned for photos on Android external storage.
 pub const DEFAULT_PHOTO_DIR: &str = "/sdcard/Pictures";
 
+/// localStorage key holding the persisted `FrameConfig` JSON on wasm32.
+#[cfg(target_arch = "wasm32")]
+pub const CONFIG_STORAGE_KEY: &str = "frame_viewer_config";
+
+/// Photo-directory label shown in the "No Photos Found" modal on wasm32
+/// (the browser has no filesystem path; photos live in IndexedDB, step 4d).
+#[cfg(target_arch = "wasm32")]
+pub const WEB_PHOTO_DIR_LABEL: &str = "browser storage";
+
 /// Default slide display duration in seconds before starting the next transition.
 const DEFAULT_SLIDE_SECS: f32 = 12.0;
 
@@ -414,6 +423,10 @@ impl FrameConfig {
     }
 
     /// Loads configuration from disk, falling back to defaults on any error.
+    ///
+    /// On wasm32 the filesystem is unavailable, so the same pretty JSON is
+    /// persisted in `localStorage` under key `"frame_viewer_config"`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(base_dir: &PathBuf) -> Self {
         let path = Self::file_path(base_dir);
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -424,7 +437,19 @@ impl FrameConfig {
         cfg
     }
 
+    /// Loads configuration from `localStorage` on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load(_base_dir: &PathBuf) -> Self {
+        let Some(raw) = crate::web_storage::get(CONFIG_STORAGE_KEY) else {
+            return Self::default();
+        };
+        let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        cfg.clamp();
+        cfg
+    }
+
     /// Saves configuration to disk as pretty-printed JSON.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, base_dir: &PathBuf) {
         let _ = fs::create_dir_all(base_dir);
         let path = Self::file_path(base_dir);
@@ -432,6 +457,29 @@ impl FrameConfig {
             let _ = fs::write(path, json);
         }
     }
+
+    /// Saves configuration to `localStorage` as pretty-printed JSON on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self, _base_dir: &PathBuf) {
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = crate::web_storage::set(CONFIG_STORAGE_KEY, &json);
+        }
+    }
+}
+
+/// Returns the photo-directory label to show in the UI.
+///
+/// On wasm32 the browser has no filesystem path, so the default
+/// `/sdcard/Pictures` is replaced by a web-appropriate label; on other
+/// targets the configured path is shown unchanged.
+pub fn photo_dir_label(configured: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if configured == DEFAULT_PHOTO_DIR {
+            return WEB_PHOTO_DIR_LABEL.to_owned();
+        }
+    }
+    configured.to_owned()
 }
 
 /// Converts a human-readable frame name (e.g. `"Kitchen Frame"`) into a valid mDNS label (`"kitchen-frame"`).

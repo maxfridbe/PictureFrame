@@ -397,7 +397,7 @@ pub fn draw_overlay(
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(&live_cfg.photo_dir)
+                                RichText::new(crate::config::photo_dir_label(&live_cfg.photo_dir))
                                     .size(16.0)
                                     .color(TEXT_MUTED),
                             );

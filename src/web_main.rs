@@ -103,7 +103,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     // Dummy config dir: std::fs fails silently on wasm, FrameConfig::load
     // falls back to defaults (localStorage persistence is step 4c).
     let config_dir = std::path::PathBuf::from(".");
-    let st = FrameState::new(&config_dir);
+    let mut st = FrameState::new(&config_dir);
 
     let mut app = WebApp {
         st,
