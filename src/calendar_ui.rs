@@ -8,6 +8,7 @@ use egui::{
     Stroke, Vec2,
 };
 
+use crate::calendar_dates::{self as cal_dates, CalView};
 use crate::widgets::UpcomingItem;
 
 /// Pastel card palette `(fill, left_stripe)` matching the Skylight-style week view.
@@ -41,13 +42,17 @@ struct EventEditor {
     shift: bool,
 }
 
-/// Persistent state for the fullscreen Skylight-style week calendar view.
+/// Persistent state for the fullscreen Skylight-style calendar view.
 #[derive(Debug, Default)]
 pub struct CalendarModalState {
-    /// Whether the fullscreen week calendar is currently open.
+    /// Whether the fullscreen calendar is currently open.
     pub open: bool,
     /// Week offset relative to the current week (`0` = starting today, `+1` = next week, etc.).
     week_offset: i64,
+    /// The date currently being looked at; preserved across view switches.
+    focus: Option<NaiveDate>,
+    /// Active view (defaults to Week).
+    view: CalView,
     /// Optional event title highlighted after an `.ics` import.
     highlight_title: Option<String>,
     /// Optional inline Add/Edit dialog.
@@ -55,15 +60,17 @@ pub struct CalendarModalState {
 }
 
 impl CalendarModalState {
-    /// Opens the fullscreen week calendar view anchored to the current week.
+    /// Opens the fullscreen calendar view in Week mode anchored to the current week.
     pub fn open_view(&mut self) {
         self.open = true;
         self.week_offset = 0;
+        self.focus = None;
+        self.view = CalView::Week;
         self.highlight_title = None;
         self.editor = None;
     }
 
-    /// Opens the fullscreen week calendar directly to the week containing `target_date`
+    /// Opens the fullscreen calendar directly to the week containing `target_date`
     /// and highlights the newly imported event title (if provided).
     pub fn open_to_date(
         &mut self,
@@ -74,11 +81,13 @@ impl CalendarModalState {
         self.open = true;
         let delta_days = (target_date - today).num_days();
         self.week_offset = delta_days.div_euclid(7);
+        self.focus = Some(target_date);
+        self.view = CalView::Week;
         self.highlight_title = highlight_title;
         self.editor = None;
     }
 
-    /// Closes the fullscreen week calendar view.
+    /// Closes the fullscreen calendar view.
     pub fn close(&mut self) {
         self.open = false;
         self.highlight_title = None;
@@ -307,10 +316,32 @@ pub fn draw_calendar_fullscreen(
     let mut changed = false;
     let screen = ctx.screen_rect();
     let today = now_local.date_naive();
+    let view = state.view;
     let week_start = today + ChronoDuration::days(state.week_offset * 7);
     let week_end = week_start + ChronoDuration::days(6);
     let next_week_start = week_start + ChronoDuration::days(7);
     let next_week_end = next_week_start + ChronoDuration::days(6);
+    // Date currently in view; preserved across view switches.
+    let focus = state.focus.unwrap_or(week_start);
+    // Show the "Today" pill whenever we are not looking at today.
+    let off_today = if view == CalView::Week {
+        state.week_offset != 0
+    } else {
+        focus != today
+    };
+    // Per-view navigation label in the < > pill.
+    let range_lbl = match view {
+        CalView::Day => focus.format("%a, %b %d").to_string(),
+        CalView::Week => format!(
+            "{} {} - {} {}",
+            week_start.format("%b"),
+            week_start.day(),
+            week_end.format("%b"),
+            week_end.day()
+        ),
+        CalView::Month => focus.format("%B %Y").to_string(),
+        CalView::Year => focus.year().to_string(),
+    };
 
     egui::Area::new(egui::Id::new("w_calendar_fullscreen"))
         .fixed_pos(Pos2::ZERO)
@@ -365,8 +396,8 @@ pub fn draw_calendar_fullscreen(
                             }
                             ui.add_space(10.0);
 
-                            // Today jump pill (when browsing another week)
-                            if state.week_offset != 0
+                            // Today jump pill (when browsing another date)
+                            if off_today
                                 && light_pill_btn(
                                     ui,
                                     "Today",
@@ -376,10 +407,54 @@ pub fn draw_calendar_fullscreen(
                                     42.0,
                                 )
                             {
+                                state.focus = Some(today);
                                 state.week_offset = 0;
                             }
 
-                            // Week navigation pill: < Dec 10 - Dec 16 >
+                            // View switcher: Day / Week / Month / Year pills
+                            Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
+                                .rounding(Rounding::same(21.0))
+                                .inner_margin(Margin::symmetric(6.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.with_layout(
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            for v in CalView::ALL {
+                                                let active = v == view;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(v.label())
+                                                        .size(15.0)
+                                                        .strong()
+                                                        .color(if active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Color32::from_rgb(55, 65, 81)
+                                                        }),
+                                                )
+                                                .fill(if active {
+                                                    Color32::from_rgb(59, 130, 246)
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .rounding(Rounding::same(15.0))
+                                                .min_size(Vec2::new(72.0, 34.0));
+                                                if ui.add(btn).clicked() && !active {
+                                                    state.view = v;
+                                                    if v != CalView::Week
+                                                        && state.focus.is_none()
+                                                    {
+                                                        state.focus = Some(week_start);
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            ui.add_space(10.0);
+
+                            // Period navigation pill: < range >
                             Frame::none()
                                 .fill(Color32::WHITE)
                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
@@ -401,17 +476,27 @@ pub fn draw_calendar_fullscreen(
                                                 )
                                                 .clicked()
                                             {
-                                                state.week_offset -= 1;
+                                                if view == CalView::Week {
+                                                    state.week_offset -= 1;
+                                                    state.focus = None;
+                                                } else {
+                                                    let d = state.focus.unwrap_or(week_start);
+                                                    state.focus = Some(match view {
+                                                        CalView::Day => {
+                                                            d + ChronoDuration::days(-1)
+                                                        }
+                                                        CalView::Month => {
+                                                            cal_dates::shift_months(d, -1)
+                                                        }
+                                                        CalView::Year => {
+                                                            cal_dates::shift_years(d, -1)
+                                                        }
+                                                        CalView::Week => d,
+                                                    });
+                                                }
                                             }
-                                            let range_lbl = format!(
-                                                "{} {} - {} {}",
-                                                week_start.format("%b"),
-                                                week_start.day(),
-                                                week_end.format("%b"),
-                                                week_end.day()
-                                            );
                                             ui.label(
-                                                RichText::new(range_lbl)
+                                                RichText::new(&range_lbl)
                                                     .size(17.0)
                                                     .strong()
                                                     .color(Color32::from_rgb(31, 41, 55)),
@@ -428,7 +513,24 @@ pub fn draw_calendar_fullscreen(
                                                 )
                                                 .clicked()
                                             {
-                                                state.week_offset += 1;
+                                                if view == CalView::Week {
+                                                    state.week_offset += 1;
+                                                    state.focus = None;
+                                                } else {
+                                                    let d = state.focus.unwrap_or(week_start);
+                                                    state.focus = Some(match view {
+                                                        CalView::Day => {
+                                                            d + ChronoDuration::days(1)
+                                                        }
+                                                        CalView::Month => {
+                                                            cal_dates::shift_months(d, 1)
+                                                        }
+                                                        CalView::Year => {
+                                                            cal_dates::shift_years(d, 1)
+                                                        }
+                                                        CalView::Week => d,
+                                                    });
+                                                }
                                             }
                                         },
                                     );
@@ -437,6 +539,25 @@ pub fn draw_calendar_fullscreen(
                     });
 
                     ui.add_space(16.0);
+
+                    if view != CalView::Week {
+                        // Day/Month/Year bodies land in later steps; show a
+                        // placeholder that proves the switcher + navigation.
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(120.0);
+                            ui.label(
+                                RichText::new(format!("{} view", view.label()))
+                                    .size(28.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(107, 114, 128)),
+                            );
+                            ui.label(
+                                RichText::new(&range_lbl)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(156, 163, 175)),
+                            );
+                        });
+                    } else {
 
                     // --- 4x2 Week Grid ---
                     let avail = ui.available_size();
@@ -702,6 +823,8 @@ pub fn draw_calendar_fullscreen(
 
                     if let Some(ed) = open_editor_for {
                         state.editor = Some(ed);
+                    }
+
                     }
                 });
         });
