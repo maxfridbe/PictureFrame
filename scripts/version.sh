@@ -34,6 +34,7 @@ fi
 if [ "${1:-}" = "--cargo" ]; then
   MM=$(date -u +%m)
   DD=$(date -u +%d)
+  SEQ="${VERSION##*.}"
   PATCH=$((10#$DD * 10 + 10#$SEQ))
   echo "$((10#$YY)).$((10#$MM)).${PATCH}"
 else
