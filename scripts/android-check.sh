@@ -14,11 +14,22 @@ export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$T/armv7a-linux-androideabi30
 if [ "$1" = apk ]; then
   keytool -genkey -v -keystore /tmp/release.keystore -storepass android -alias androiddebugkey -keypass android \
     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=PictureFrame,O=Android,C=US" >/dev/null 2>&1
+  rc=0
   for t in armv7-linux-androideabi aarch64-linux-android; do
-    echo "== cargo apk build --release --target $t"
-    cargo apk build --release --target $t 2>&1 | tail -6
-    ls -la target/release/apk/frame_viewer.apk && $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs target/release/apk/frame_viewer.apk | head -2
+    echo "== cargo apk build --release --lib --target $t"
+    # --lib: the crate is a cdylib; without --lib cargo-apk panics in its
+    # post-sign artifact step ("Bin is not compatible with Cdylib").
+    cargo apk build --release --lib --target $t 2>&1 | tail -6
+    brc=${PIPESTATUS[0]}
+    echo "EXIT=$brc"
+    if [ "$brc" -ne 0 ]; then
+      rc=$brc
+      continue
+    fi
+    ls -la target/release/apk/frame_viewer.apk || rc=1
+    $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs target/release/apk/frame_viewer.apk | head -2 || rc=1
   done
+  exit "$rc"
 else
   for t in aarch64-linux-android armv7-linux-androideabi; do
     echo "== cargo check --lib --target $t"

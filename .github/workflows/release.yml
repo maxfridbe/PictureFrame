@@ -81,13 +81,15 @@ jobs:
 
       - name: Build ARMv7 APK (armv7-linux-androideabi)
         run: |
-          cargo apk build --release --target armv7-linux-androideabi
+          # --lib: the crate is a cdylib; without --lib cargo-apk panics in its
+          # post-sign artifact step ("Bin is not compatible with Cdylib").
+          cargo apk build --release --lib --target armv7-linux-androideabi
           cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
           "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk"
 
       - name: Build ARMv8 APK (aarch64-linux-android)
         run: |
-          cargo apk build --release --target aarch64-linux-android
+          cargo apk build --release --lib --target aarch64-linux-android
           cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
           "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
 
