@@ -289,6 +289,12 @@ impl PhotoQueue {
         self.paths.len()
     }
 
+    /// Index of the currently selected photo in `paths` (diagnostics/tests).
+    #[cfg(target_arch = "wasm32")]
+    pub fn current_idx(&self) -> usize {
+        self.current_idx
+    }
+
     /// Returns whether no photos were found.
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()

@@ -22,10 +22,19 @@ use crate::gfx::Gfx;
 use crate::pointer::PointerPhase;
 use crate::renderer::SlideRenderer;
 use crate::ui::UiAction;
+use glow::HasContext as _;
 
 struct WebApp {
     st: FrameState,
     gfx: Gfx,
+    /// The canvas element: resize updates its backing-store size.
+    canvas: HtmlCanvasElement,
+    /// Diagnostics: last current slide name logged to the console.
+    last_slide_name: Option<String>,
+    /// Diagnostics: last queue index logged (advance proof).
+    last_idx: Option<usize>,
+    /// Diagnostics: accumulated wall time since the last status line.
+    diag_accum: f32,
     last_tick: Instant,
     /// Kept alive so the requestAnimationFrame closure is not dropped.
     _raf: Option<Closure<dyn FnMut()>>,
@@ -130,6 +139,10 @@ fn spawn_seed_task(app: &Rc<RefCell<WebApp>>) {
 /// same-origin URL is fetched, its bytes stored via the IndexedDB `put` path,
 /// then the query is stripped (`history.replaceState`) and the page reloads
 /// ONCE. After the reload the photos must come from IndexedDB only.
+///
+/// Second param: `&slide_secs=N` (parsed BEFORE the reload branch) sets the
+/// slide duration for this page load only via `PENDING_SLIDE_OVERRIDE`; it is
+/// never saved to localStorage.
 fn maybe_test_hook(window: Window) {
     let Some(search) = window.location().search().ok() else {
         return;
@@ -137,6 +150,16 @@ fn maybe_test_hook(window: Window) {
     let Some(query) = search.strip_prefix('?') else {
         return;
     };
+    // slide_secs override applies on every load (also after the import reload).
+    if let Some(v) = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("slide_secs="))
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        let dm = (v * 10.0).round().clamp(10.0, 1200.0) as i32;
+        crate::web_photos::PENDING_SLIDE_OVERRIDE.store(dm, std::sync::atomic::Ordering::Relaxed);
+        web_sys::console::error_1(&format!("pf: hook: slide_secs override {v}s").into());
+    }
     let Some(value) = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("pf_test="))
@@ -175,17 +198,54 @@ fn maybe_test_hook(window: Window) {
             }
         }
         // Strip the query, then reload once: the photos now come from IndexedDB.
+        // Keep the slide_secs override across the reload (it is re-applied on
+        // every load and never saved to localStorage).
         if let Some(w) = web_sys::window() {
-            let path = w
+            let mut url = w
                 .location()
                 .pathname()
                 .unwrap_or_else(|_| "/".to_owned());
+            let slide = crate::web_photos::PENDING_SLIDE_OVERRIDE
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if slide > 0 {
+                url = format!("{url}?slide_secs={}", slide as f32 / 10.0);
+            }
             let _ = w.history().and_then(|h| {
-                h.replace_state_with_url(&JsValue::NULL, "", Some(&path))
+                h.replace_state_with_url(&JsValue::NULL, "", Some(&url))
             });
             let _ = w.location().reload();
         }
     });
+}
+
+/// Sizes the canvas backing store to the window (CSS pixels * devicePixelRatio),
+/// keeps the CSS size at 100%, and updates the GL size/viewport to match.
+fn sync_canvas_size(canvas: &HtmlCanvasElement, gfx: &mut Gfx) {
+    let dpr = web_sys::window().map(|w| w.device_pixel_ratio()).unwrap_or(1.0);
+    let css_w = web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1280.0);
+    let css_h = web_sys::window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(800.0);
+    let w = (css_w * dpr).round() as i32;
+    let h = (css_h * dpr).round() as i32;
+    canvas.set_width(w.max(1) as u32);
+    canvas.set_height(h.max(1) as u32);
+    if let Ok(style) = canvas.style().set_property("width", "100%") {
+        let _ = style;
+    }
+    let _ = canvas.style().set_property("height", "100%");
+    gfx.width = w;
+    gfx.height = h;
+    if let Some(gl_ctx) = gfx.gl.as_ref() {
+        // SAFETY: the glow context is only ever used from this thread.
+        unsafe {
+            gl_ctx.viewport(0, 0, gfx.width, gfx.height);
+        }
+    }
 }
 
 /// Starts the PictureFrame UI on the canvas with the given element id.
@@ -212,15 +272,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         .ok_or("canvas element not found")?
         .dyn_into::<HtmlCanvasElement>()?;
 
-    // Size the canvas to the window (CSS pixels * devicePixelRatio).
-    let dpr = window.device_pixel_ratio();
-    let css_w = window.inner_width()?.as_f64().unwrap_or(1280.0);
-    let css_h = window.inner_height()?.as_f64().unwrap_or(720.0);
-    canvas.set_width((css_w * dpr) as u32);
-    canvas.set_height((css_h * dpr) as u32);
-    canvas.style().set_property("width", "100%")?;
-    canvas.style().set_property("height", "100%")?;
-
+    // Size the canvas to the window; gfx is sized right after creation.
     let gl = canvas
         .get_context("webgl2")?
         .ok_or("no webgl2 context")?
@@ -232,9 +284,10 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         gl.clone().unchecked_into(),
     ));
 
+
+
     let mut gfx = Gfx::new();
-    gfx.width = canvas.width() as i32;
-    gfx.height = canvas.height() as i32;
+    sync_canvas_size(&canvas, &mut gfx);
 
     match SlideRenderer::new(std::sync::Arc::clone(&glow_ctx)) {
         Ok(r) => gfx.slide_renderer = Some(r),
@@ -258,11 +311,26 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     // Dummy config dir: std::fs fails silently on wasm, FrameConfig::load
     // falls back to defaults (localStorage persistence is step 4c).
     let config_dir = std::path::PathBuf::from(".");
-    let st = FrameState::new(&config_dir);
+    let mut st = FrameState::new(&config_dir);
+    // TEST HOOK (runs after FrameState::new): `?pf_test=...&slide_secs=N`
+    // overrides the slide timers for this page load only.
+    maybe_test_hook(window.clone());
+    let override_dm = crate::web_photos::PENDING_SLIDE_OVERRIDE
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if override_dm > 0 {
+        st.cfg.slide_secs = (override_dm as f32) / 10.0;
+        st.draft_cfg.slide_secs = st.cfg.slide_secs;
+        st.cfg.transition_secs = 1.0;
+        st.draft_cfg.transition_secs = 1.0;
+    }
 
     let mut app = WebApp {
         st,
         gfx,
+        canvas: canvas.clone(),
+        last_slide_name: None,
+        last_idx: None,
+        diag_accum: 0.0,
         last_tick: Instant::now(),
         _raf: None,
     };
@@ -272,11 +340,21 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
 
     // Drive the frame loop with requestAnimationFrame.
     let app_ref = Rc::new(RefCell::new(app));
+
+    // Window resize -> canvas backing store + gfx size + GL viewport.
+    {
+        let app_r = Rc::clone(&app_ref);
+        let closure = Closure::wrap(Box::new(move || {
+            let mut app = app_r.borrow_mut();
+            let canvas = app.canvas.clone();
+            sync_canvas_size(&canvas, &mut app.gfx);
+        }) as Box<dyn FnMut()>);
+        let _ = window.add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+
     APP.with(|a| *a.borrow_mut() = Some(Rc::clone(&app_ref)));
     spawn_seed_task(&app_ref);
-    // TEST HOOK: `?pf_test=import:URL1,URL2` fetches each URL, persists the
-    // bytes to IndexedDB, strips the query and reloads once (see above).
-    maybe_test_hook(window.clone());
     let app_for_raf = Rc::clone(&app_ref);
     let closure = Closure::wrap(Box::new(move || {
         tick(&app_for_raf);
@@ -346,6 +424,58 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
 
     // No sleep on web: requestAnimationFrame paces the loop (~16 ms).
 
+    // Keep the canvas/gfx size in sync with the window (the resize listener
+    // covers changes; this also catches the first frame after load).
+    {
+        let canvas = app.canvas.clone();
+        sync_canvas_size(&canvas, &mut app.gfx);
+    }
+    let idx = app.st.queue.current_idx();
+    if app.last_idx != Some(idx) {
+        let name = app
+            .st
+            .current
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "none".to_owned());
+        web_sys::console::error_1(
+            &format!(
+                "pf: slide index={idx} name={name} slide_secs={}",
+                app.st.cfg.slide_secs,
+            )
+            .into(),
+        );
+        app.last_idx = Some(idx);
+        app.last_slide_name = Some(name);
+        app.diag_accum = 0.0;
+    }
+    app.diag_accum += dt;
+    if app.diag_accum >= 5.0 {
+        app.diag_accum = 0.0;
+        let cur = app
+            .st
+            .current
+            .as_ref()
+            .map(|s| format!("{} elapsed={:.1}", s.name, s.elapsed))
+            .unwrap_or_else(|| "none".to_owned());
+        let next = app
+            .st
+            .next_slide
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "none".to_owned());
+        web_sys::console::error_1(
+            &format!(
+                "pf: tick idx={} cur={cur} next={next} decoding={} paused={} overlay={:?}",
+                app.st.queue.current_idx(),
+                app.st.queue.is_decoding(),
+                app.st.paused,
+                app.st.overlay_mode,
+            )
+            .into(),
+        );
+    }
+
     // Schedule the next frame.
     if let Some(window) = web_sys::window()
         && let Some(raf) = &app._raf {
@@ -353,7 +483,7 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
         }
 }
 
-fn attach_mouse_listeners(window: &Window, canvas: &HtmlCanvasElement, st: &mut FrameState) {
+fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement, st: &mut FrameState) {
     let st_ref = Rc::new(RefCell::new(st));
 
     // Mouse down / up -> PointerPhase::Down / Up.
@@ -418,7 +548,4 @@ fn attach_mouse_listeners(window: &Window, canvas: &HtmlCanvasElement, st: &mut 
         let _ = canvas.add_event_listener_with_callback("wheel", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-
-    // Window resize -> update gfx size (stored on the canvas element style).
-    let _ = window;
 }

@@ -149,3 +149,11 @@ pub async fn load_all() -> Result<Vec<(String, Vec<u8>)>, JsValue> {
     }
     Ok(out)
 }
+
+/// Pending test-slide override (wasm32 only): slide duration in DECISECONDS,
+/// 0 = no override. Set by the `?pf_test=...&slide_secs=N` hook BEFORE
+/// `start()`; applied by `FrameConfig::load` on wasm so the override survives
+/// the config load and is never saved back to localStorage. Transition is
+/// forced to 1.0 s while the override is active.
+#[cfg(target_arch = "wasm32")]
+pub static PENDING_SLIDE_OVERRIDE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
