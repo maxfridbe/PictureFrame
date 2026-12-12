@@ -1423,10 +1423,12 @@ impl WidgetState {
                 let cpu_name = if cfg!(target_os = "android") {
                     "RK3326".to_owned()
                 } else {
-                    self.metrics
-                        .cpu_model
-                        .clone()
-                        .unwrap_or_else(|| "Linux".to_owned())
+                    shorten_cpu_name(
+                        self.metrics
+                            .cpu_model
+                            .as_deref()
+                            .unwrap_or("Linux"),
+                    )
                 };
                 let resp = egui::Area::new(egui::Id::new("w_system"))
                     .fixed_pos(pos)
@@ -1434,8 +1436,33 @@ impl WidgetState {
                         glass_card_outlined(fill, dragging).show(ui, |ui| {
                             ui.set_width(rail_w - 28.0);
                             ui.horizontal(|ui| {
+                                let name_font = egui::FontId::proportional(15.0);
+                                let ram_font = egui::FontId::proportional(12.0);
+                                let ram_text = format!(
+                                    "RAM {}M / {}M",
+                                    self.metrics.mem_free_mb, self.metrics.mem_total_mb
+                                );
+                                let temp_text = format!("{}  {temp_str}", icons::CHIP);
+                                // Measure the right-hand texts so the CPU name can
+                                // never overlap them.
+                                let ram_w = ui
+                                    .fonts(|f| {
+                                        f.layout_no_wrap(ram_text.clone(), ram_font, Color32::WHITE)
+                                            .size()
+                                            .x
+                                    })
+                                    .min(150.0);
+                                let temp_w = ui
+                                    .fonts(|f| {
+                                        f.layout_no_wrap(temp_text.clone(), name_font.clone(), Color32::WHITE)
+                                            .size()
+                                            .x
+                                    })
+                                    .min(60.0);
+                                let avail = (rail_w - 28.0) - 28.0 - ram_w - temp_w;
+                                let name = truncate_to_width(ui, &cpu_name, name_font, avail.max(40.0));
                                 ui.label(
-                                    RichText::new(format!("{}  {cpu_name}  {temp_str}", icons::CHIP))
+                                    RichText::new(format!("{name}  {temp_str}"))
                                         .size(15.0)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -1444,15 +1471,11 @@ impl WidgetState {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "RAM {}M / {}M",
-                                                self.metrics.mem_free_mb,
-                                                self.metrics.mem_total_mb
-                                            ))
-                                            .size(12.0)
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                226, 232, 240, 225,
-                                            )),
+                                            RichText::new(ram_text)
+                                                .size(12.0)
+                                                .color(Color32::from_rgba_unmultiplied(
+                                                    226, 232, 240, 225,
+                                                )),
                                         );
                                     },
                                 );
@@ -2477,6 +2500,43 @@ fn scaled_fill(r: u8, g: u8, b: u8, max_a: u8, reveal: f32) -> Color32 {
     } else {
         Color32::from_rgba_unmultiplied(r, g, b, a)
     }
+}
+
+/// Linux host CPU name: strips vendor/noise tokens so the System card stays
+/// readable ("Intel(R) Xeon(R) W-11955M CPU @ 2.60GHz" -> "W-11955M").
+/// Android never calls this (its label is the fixed "RK3326").
+fn shorten_cpu_name(name: &str) -> String {
+    let mut out = name.to_owned();
+    for token in ["(R)", "(TM)", "(C)", "Intel", "Xeon", "CPU", "Processor"] {
+        out = out.replace(token, " ");
+    }
+    // Drop a trailing "@ 2.60GHz" style clock spec.
+    if let Some(at) = out.find('@') {
+        out.truncate(at);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Width-aware truncation with an ellipsis; a no-op when `text` fits in
+/// `avail` pixels (so short labels like "RK3326" render unchanged).
+fn truncate_to_width(ui: &egui::Ui, text: &str, font: egui::FontId, avail: f32) -> String {
+    let measure = |s: &str, font: &egui::FontId| {
+        ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE))
+            .size()
+            .x
+    };
+    if measure(text, &font) <= avail {
+        return text.to_owned();
+    }
+    let mut best = String::new();
+    for (idx, _) in text.char_indices() {
+        let candidate = format!("{}…", &text[..idx]);
+        if measure(&candidate, &font) > avail {
+            break;
+        }
+        best = candidate;
+    }
+    best
 }
 
 /// Borderless translucent dark-glass card frame (with crisp outline only while dragging).
