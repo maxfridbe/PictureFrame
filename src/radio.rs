@@ -62,6 +62,7 @@ pub const DEFAULT_STATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -214,6 +215,7 @@ impl RadioPlayer {
         let status = Arc::clone(&self.status);
         let vol = Arc::clone(&self.volume_pct);
         let url_owned = url.to_owned();
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("radio-stream".to_owned())
             .spawn(move || {
@@ -227,10 +229,17 @@ impl RadioPlayer {
                     }
                 }
             });
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads / AAudio on web: radio streaming is a no-op (Web Audio
+            // arrives in 4c).
+            drop((url_owned, stop, vol, status));
+        }
     }
 }
 
 /// Nudges Android's system media volume asynchronously (`24` = up, `25` = down).
+#[cfg(not(target_arch = "wasm32"))]
 fn send_android_volume_key(keycode: i32) {
     let _ = thread::Builder::new()
         .name("vol-key".to_owned())
@@ -240,6 +249,9 @@ fn send_android_volume_key(keycode: i32) {
                 .status();
         });
 }
+
+#[cfg(target_arch = "wasm32")]
+fn send_android_volume_key(_keycode: i32) {}
 
 /// Connects to an HTTP MP3 stream, decodes with `symphonia`, and writes PCM to Android `AAudio`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -336,6 +348,7 @@ fn stream_mp3_to_aaudio(
 }
 
 /// Dynamic FFI handle to Android's `libaaudio.so` output stream.
+#[cfg(not(target_arch = "wasm32"))]
 struct AAudioOut {
     stream: *mut c_void,
     fn_write: unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32,
@@ -343,6 +356,7 @@ struct AAudioOut {
     fn_close: unsafe extern "C" fn(*mut c_void) -> i32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AAudioOut {
     /// Opens and starts an `AAudio` stereo/mono `PCM_I16` output stream.
     fn open(sample_rate: i32, channels: i32) -> Result<Self> {
@@ -494,6 +508,7 @@ impl AAudioOut {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for AAudioOut {
     fn drop(&mut self) {
         // SAFETY: `self.stream` is owned by `self` and closed once on drop.
@@ -528,6 +543,7 @@ impl AlarmRinger {
         self.ringing = true;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Arc::clone(&stop);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("timer-alarm-ring".to_owned())
             .spawn(move || {
@@ -566,6 +582,12 @@ impl AlarmRinger {
                 }
                 log::info!("Timer alarm: audio ring stopped");
             });
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads / AAudio / su on web: alarm chime is a no-op
+            // (Web Audio arrives in 4c).
+            drop(stop);
+        }
     }
 
     /// Silences the alarm chime immediately.

@@ -81,7 +81,7 @@ fn mdns_loop(enabled: Arc<AtomicBool>, slug: Arc<Mutex<String>>) {
     let _ = sock.set_multicast_loop_v4(false);
     let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
 
-    let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
+    let mut last_announce = Instant::now().checked_sub(ANNOUNCE_INTERVAL).unwrap_or_else(Instant::now);
     let mut was_enabled = false;
     let mut buf = [0u8; 1500];
 

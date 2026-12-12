@@ -464,7 +464,7 @@ impl WidgetState {
             calc: CalculatorState::default(),
             feed_path,
             last_mtime: None,
-            last_poll: Instant::now() - FEED_POLL_INTERVAL,
+            last_poll: Instant::now().checked_sub(FEED_POLL_INTERVAL).unwrap_or_else(Instant::now),
             active_tab: 0,
             last_touch_pos: None,
             last_touch_at: None,
@@ -613,7 +613,7 @@ impl WidgetState {
     pub fn set_photo_dir(&mut self, photo_dir: &str) {
         self.feed_path = Path::new(photo_dir).join("widgets.json");
         self.last_mtime = None;
-        self.last_poll = Instant::now() - FEED_POLL_INTERVAL;
+        self.last_poll = Instant::now().checked_sub(FEED_POLL_INTERVAL).unwrap_or_else(Instant::now);
         self.poll_if_due();
     }
 

@@ -48,10 +48,7 @@ pub struct NtpStatus {
 impl NtpStatus {
     /// Returns the current NTP-corrected Unix timestamp in seconds.
     pub fn now_unix_secs(&self) -> i64 {
-        let sys = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+        let sys = crate::time::now_unix_secs() as f64;
         (sys + self.offset_secs).round() as i64
     }
 }
@@ -117,9 +114,12 @@ impl NetServices {
         let st = Arc::clone(&state);
         let co = Arc::clone(&coords);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("net-services".to_owned())
             .spawn(move || worker_loop(st, co));
+        #[cfg(target_arch = "wasm32")]
+        drop((st, co));
 
         Self { state, coords }
     }
@@ -135,6 +135,7 @@ impl NetServices {
     /// and updates weather coordinates automatically.
     pub fn lookup_zip_async(&self, zip: String, on_done: Arc<Mutex<Option<ZipLookupResult>>>) {
         let coords = Arc::clone(&self.coords);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("zip-lookup".to_owned())
             .spawn(move || {
@@ -157,6 +158,11 @@ impl NetServices {
                     });
                 }
             });
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads on web: ZIP lookup is a no-op (fetch arrives in 4c).
+            drop((zip, coords, on_done));
+        }
     }
 
     /// Returns a cloned snapshot of the latest NTP and weather data.
@@ -170,8 +176,8 @@ impl NetServices {
 
 /// Background loop syncing SNTP time and polling NWS weather periodically.
 fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
-    let mut last_ntp = Instant::now() - NTP_REFRESH_INTERVAL;
-    let mut last_weather = Instant::now() - WEATHER_REFRESH_INTERVAL;
+    let mut last_ntp = Instant::now().checked_sub(NTP_REFRESH_INTERVAL).unwrap_or_else(Instant::now);
+    let mut last_weather = Instant::now().checked_sub(WEATHER_REFRESH_INTERVAL).unwrap_or_else(Instant::now);
     let mut last_coords = (0.0_f64, 0.0_f64);
 
     loop {
@@ -215,7 +221,7 @@ fn worker_loop(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
                         guard.weather_error = Some(format!("{err}"));
                     }
                     // Retry sooner after transient failure.
-                    last_weather = Instant::now() - WEATHER_REFRESH_INTERVAL + Duration::from_secs(60);
+                    last_weather = Instant::now().checked_sub(WEATHER_REFRESH_INTERVAL).unwrap_or_else(Instant::now) + Duration::from_secs(60);
                 }
             }
         }

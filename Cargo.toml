@@ -52,9 +52,29 @@ serde_json = "1.0"
 symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
 getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"
 rand = "0.8"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "HtmlCanvasElement",
+    "WebGl2RenderingContext",
+    "Performance",
+    "MouseEvent",
+    "WheelEvent",
+    "KeyboardEvent",
+    "Element",
+    "EventTarget",
+    "console",
+    "Storage",
+    "CssStyleDeclaration",
+    "DomRect",
+    "HtmlElement",
+] }
 web-time = "1"
+wasm-bindgen = "=0.2.130"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }

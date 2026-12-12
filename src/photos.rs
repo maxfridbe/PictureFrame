@@ -118,10 +118,17 @@ impl PhotoQueue {
         let thumb_dir = cache_dir.join("thumb_cache");
         let _ = fs::create_dir_all(&thumb_dir);
 
+        #[cfg(not(target_arch = "wasm32"))]
         thread::Builder::new()
             .name("photo-decoder".to_owned())
             .spawn(move || decoder_loop(req_rx, res_tx, worker_gen, thumb_dir))
             .expect("failed to spawn photo decoder thread");
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads on web: drop the channels; photos arrive via IndexedDB
+            // (step 4c) and decode inline on the main thread.
+            drop((req_rx, res_tx, worker_gen, thumb_dir));
+        }
 
         let mut queue = Self {
             paths: Vec::new(),
@@ -419,11 +426,14 @@ fn decode_and_prepare(path: &Path, thumb_dir: &Path) -> Result<DecodedPhoto> {
     // Quick Share / Web Portal photos display immediately without waiting for JPEG re-encoding.
     if let Some(cp) = cache_path {
         let rgb_for_cache = resized.to_rgb8();
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("thumb-cache-write".to_owned())
             .spawn(move || {
                 let _ = rgb_for_cache.save(cp);
             });
+        #[cfg(target_arch = "wasm32")]
+        drop((rgb_for_cache, cp));
     }
 
     log::info!(

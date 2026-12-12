@@ -5,3 +5,4 @@
 *.keystore
 *.jks
 .DS_Store
+/dist

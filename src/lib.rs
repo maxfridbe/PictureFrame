@@ -37,6 +37,8 @@ mod ui;
 mod webserver;
 #[cfg(not(target_arch = "wasm32"))]
 mod webserver;
+#[cfg(target_arch = "wasm32")]
+mod web_main;
 mod widgets;
 
 use std::ffi::{CString, c_void};

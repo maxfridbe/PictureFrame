@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PictureFrame</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    #frame { display: block; width: 100%; height: 100%; }
+    #err { position: fixed; left: 8px; top: 8px; color: #f66; font: 12px monospace; white-space: pre-wrap; z-index: 10; max-width: 90%; }
+  </style>
+</head>
+<body>
+  <canvas id="frame"></canvas>
+  <pre id="err"></pre>
+  <script type="module">
+    const err = (msg) => {
+      const el = document.getElementById('err');
+      el.textContent += msg + '\n';
+      console.error(msg);
+    };
+    window.onerror = (msg, src, line, col, e) => err(`onerror: ${msg} @ ${src}:${line}:${col}`);
+    window.addEventListener('unhandledrejection', (e) => err(`unhandled rejection: ${e.reason}`));
+    try {
+      const module = await import('./frame_viewer.js');
+      await module.default();
+      module.start('frame');
+    } catch (e) {
+      err(`init failed: ${e}`);
+    }
+  </script>
+</body>
+</html>

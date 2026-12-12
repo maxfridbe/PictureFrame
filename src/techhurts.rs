@@ -70,9 +70,12 @@ impl SatelliteWidgets {
     pub fn start() -> Self {
         let shared = Arc::new(Mutex::new(SatShared::default()));
         let bg = Arc::clone(&shared);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("techhurts-sat".to_owned())
             .spawn(move || sat_worker_loop(bg));
+        #[cfg(target_arch = "wasm32")]
+        drop(bg);
         Self {
             shared,
             goes_tex: None,
@@ -143,7 +146,7 @@ fn sat_worker_loop(shared: Arc<Mutex<SatShared>>) {
                     if let Ok(mut s) = shared.lock() {
                         s.goes_error = Some(format!("{e}"));
                     }
-                    last_goes = Some(Instant::now() - SAT_REFRESH_INTERVAL + Duration::from_secs(60));
+                    last_goes = Some(Instant::now().checked_sub(SAT_REFRESH_INTERVAL).unwrap_or_else(Instant::now) + Duration::from_secs(60));
                 }
             }
         }
@@ -163,7 +166,7 @@ fn sat_worker_loop(shared: Arc<Mutex<SatShared>>) {
                     if let Ok(mut s) = shared.lock() {
                         s.himawari_error = Some(format!("{e}"));
                     }
-                    last_hima = Some(Instant::now() - SAT_REFRESH_INTERVAL + Duration::from_secs(60));
+                    last_hima = Some(Instant::now().checked_sub(SAT_REFRESH_INTERVAL).unwrap_or_else(Instant::now) + Duration::from_secs(60));
                 }
             }
         }
@@ -507,6 +510,7 @@ impl GoesInspector {
         }
 
         let sh = Arc::clone(&self.shared);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = thread::Builder::new()
             .name("goes-hires-dl".to_owned())
             .spawn(move || {
@@ -519,6 +523,8 @@ impl GoesInspector {
                     }
                 }
             });
+        #[cfg(target_arch = "wasm32")]
+        drop(sh);
     }
 
     /// Applies a 2-finger pinch zoom multiplier to the inspector.
