@@ -884,21 +884,149 @@ pub fn draw_calendar_fullscreen(
                             state.view = CalView::Day;
                         }
                     } else if view == CalView::Year {
-                        // Year view body lands in a later step.
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(120.0);
-                            ui.label(
-                                RichText::new(format!("{} view", view.label()))
-                                    .size(28.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(107, 114, 128)),
-                            );
-                            ui.label(
-                                RichText::new(&range_lbl)
-                                    .size(18.0)
-                                    .color(Color32::from_rgb(156, 163, 175)),
-                            );
-                        });
+                        // --- Year view: 4x3 grid of months; tapping a month opens Month view.
+                        let year = focus.year();
+
+                        // Bucket event counts per month within the focused year.
+                        let mut month_counts: [usize; 12] = Default::default();
+                        for ev in events.iter() {
+                            if let Some((d, _)) = parse_event_datetime(&ev.when, now_local)
+                                && d.year() == year
+                            {
+                                month_counts[(d.month() as usize) - 1] += 1;
+                            }
+                        }
+
+                        let avail = ui.available_size();
+                        let gap = 12.0_f32;
+                        let cell_w = ((avail.x - gap * 3.0) / 4.0).max(180.0);
+                        let cell_h = ((avail.y - gap * 2.0) / 3.0).max(150.0);
+
+                        // Pending month tapped inside a cell (applied after the grid draws).
+                        let mut pending_month: Option<u32> = None;
+
+                        for row in 0..3 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col in 0..4 {
+                                    let month = (row * 4 + col + 1) as u32;
+                                    let month_start =
+                                        cal_dates::month_start(NaiveDate::from_ymd_opt(
+                                            year, month, 1,
+                                        ).expect("valid date"));
+                                    let is_current_month = year == today.year()
+                                        && month == today.month();
+                                    let count = month_counts[(month - 1) as usize];
+
+                                    Frame::none()
+                                        .fill(Color32::WHITE)
+                                        .stroke(Stroke::new(
+                                            if is_current_month { 2.0_f32 } else { 1.0_f32 },
+                                            if is_current_month {
+                                                Color32::from_rgb(59, 130, 246)
+                                            } else {
+                                                Color32::from_rgb(226, 232, 240)
+                                            },
+                                        ))
+                                        .rounding(Rounding::same(14.0))
+                                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                                        .show(ui, |ui| {
+                                            let (cell_rect, resp) = ui.allocate_at_least(
+                                                Vec2::new(cell_w - 24.0, cell_h - 20.0),
+                                                Sense::click(),
+                                            );
+                                            ui.allocate_ui_at_rect(cell_rect, |ui| {
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(8.0);
+                                                    // Month name (current month gets the blue pill).
+                                                    let name =
+                                                        month_start.format("%B").to_string();
+                                                    if is_current_month {
+                                                        Frame::none()
+                                                            .fill(Color32::from_rgb(
+                                                                59, 130, 246,
+                                                            ))
+                                                            .rounding(Rounding::same(13.0))
+                                                            .inner_margin(Margin::symmetric(
+                                                                10.0, 2.0,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(name)
+                                                                        .size(16.0)
+                                                                        .strong()
+                                                                        .color(Color32::WHITE),
+                                                                );
+                                                            });
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(name)
+                                                                .size(16.0)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(
+                                                                    55, 65, 81,
+                                                                )),
+                                                        );
+                                                    }
+                                                    ui.add_space(10.0);
+                                                    // Event dots: up to 5, one per event.
+                                                    let dots = count.min(5);
+                                                    if dots > 0 {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.horizontal_centered(|ui| {
+                                                                for k in 0..dots {
+                                                                    let (fill, _) = EVENT_PALETTE
+                                                                        [k % EVENT_PALETTE.len()];
+                                                                    let (dot_rect, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            Vec2::splat(9.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                    ui.painter().circle_filled(
+                                                                        dot_rect.center(),
+                                                                        4.5,
+                                                                        fill,
+                                                                    );
+                                                                }
+                                                            });
+                                                        });
+                                                        if count > 5 {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "+{} more",
+                                                                    count - 5
+                                                                ))
+                                                                .size(10.0)
+                                                                .color(Color32::from_rgb(
+                                                                    156, 163, 175,
+                                                                )),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("No events")
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(
+                                                                    156, 163, 175,
+                                                                )),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            if resp.clicked() {
+                                                pending_month = Some(month);
+                                            }
+                                        });
+                                }
+                            });
+                        }
+
+                        if let Some(m) = pending_month {
+                            state.focus = Some(NaiveDate::from_ymd_opt(year, m, 1)
+                                .expect("valid date"));
+                            state.view = CalView::Month;
+                        }
                     } else {
 
                     // --- 4x2 Week Grid ---
