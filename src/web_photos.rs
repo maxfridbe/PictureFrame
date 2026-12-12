@@ -162,3 +162,8 @@ pub static PENDING_SLIDE_OVERRIDE: std::sync::atomic::AtomicI32 = std::sync::ato
 /// to start the radio (browser autoplay must be allowed). Consumed once.
 #[cfg(target_arch = "wasm32")]
 pub static PENDING_PLAY_RADIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test hook (wasm32 only): `?pf_test=settings` (or `&settings`) opens the
+/// Settings screen on the first frame without a hold gesture.
+#[cfg(target_arch = "wasm32")]
+pub static PENDING_OPEN_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

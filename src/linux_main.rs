@@ -326,6 +326,14 @@ pub fn run_linux() {
 
     let mut st = FrameState::new(&config_dir);
     st.last_tick = Instant::now();
+    // TEST HOOK: PF_OPEN_SETTINGS=1 opens the Settings screen on the first
+    // frame (for screenshots / automated checks), on the Device tab where the
+    // version text lives.
+    if std::env::var("PF_OPEN_SETTINGS").ok().as_deref() == Some("1") {
+        st.draft_cfg = st.cfg.clone();
+        st.overlay_mode = crate::ui::OverlayMode::Config;
+        st.ui_state.tab = crate::ui::SettingsTab::Device;
+    }
 
     event_loop
         .run_app(&mut App {

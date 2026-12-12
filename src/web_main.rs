@@ -160,10 +160,6 @@ fn maybe_test_hook(window: Window) {
         crate::web_photos::PENDING_SLIDE_OVERRIDE.store(dm, std::sync::atomic::Ordering::Relaxed);
         web_sys::console::error_1(&format!("pf: hook: slide_secs override {v}s").into());
     }
-    if query.split('&').any(|kv| kv == "play_radio") {
-        crate::web_photos::PENDING_PLAY_RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
-        web_sys::console::error_1(&"pf: hook: play_radio requested".into());
-    }
     if let Some(u) = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("radio_url="))
@@ -178,7 +174,18 @@ fn maybe_test_hook(window: Window) {
     else {
         return;
     };
-    let Some(spec) = value.strip_prefix("import:") else {
+    // `pf_test` is a comma-separated list of tokens, e.g.
+    // `?pf_test=settings,play_radio,import:a.jpg,b.jpg`.
+    let tokens: Vec<&str> = value.split(',').collect();
+    if tokens.contains(&"settings") {
+        crate::web_photos::PENDING_OPEN_SETTINGS.store(true, std::sync::atomic::Ordering::Relaxed);
+        web_sys::console::error_1(&"pf: hook: settings requested".into());
+    }
+    if tokens.contains(&"play_radio") {
+        crate::web_photos::PENDING_PLAY_RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
+        web_sys::console::error_1(&"pf: hook: play_radio requested".into());
+    }
+    let Some(spec) = tokens.iter().find_map(|t| t.strip_prefix("import:")) else {
         return;
     };
     let urls: Vec<String> = spec.split(',').map(str::to_owned).collect();
@@ -224,6 +231,11 @@ fn maybe_test_hook(window: Window) {
             }
             if crate::web_photos::PENDING_PLAY_RADIO.load(std::sync::atomic::Ordering::Relaxed) {
                 params.push("play_radio".to_owned());
+            }
+            if crate::web_photos::PENDING_OPEN_SETTINGS
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                params.push("pf_test=settings".to_owned());
             }
             if let Ok(slot) = crate::radio::PENDING_RADIO_URL.lock()
                 && let Some(radio_url) = slot.as_ref() {
@@ -406,6 +418,14 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
     if crate::web_photos::PENDING_PLAY_RADIO.swap(false, std::sync::atomic::Ordering::Relaxed) {
         app.st.radio.play();
         web_sys::console::error_1(&"pf: radio play requested by hook".into());
+    }
+    // TEST HOOK: `&settings` opens the Settings screen once (no hold gesture),
+    // on the Device tab (where the version text lives).
+    if crate::web_photos::PENDING_OPEN_SETTINGS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        app.st.draft_cfg = app.st.cfg.clone();
+        app.st.overlay_mode = crate::ui::OverlayMode::Config;
+        app.st.ui_state.tab = crate::ui::SettingsTab::Device;
+        web_sys::console::error_1(&"pf: settings opened by hook".into());
     }
 
     let pending_pair = app.st.web_server.pending_pair();

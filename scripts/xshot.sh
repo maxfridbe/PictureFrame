@@ -9,12 +9,12 @@ inner=$(mktemp -p "$outdir" xshot-inner.XXXX.sh)
 cat > "$inner" <<EOS
 #!/bin/bash
 Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
-sleep 2; export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 PF_PHOTO_DIR=/pics HOME=/tmp/pfhome
+sleep 2; export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 PF_PHOTO_DIR=/pics HOME=/tmp/pfhome ${PF_OPEN_SETTINGS:+PF_OPEN_SETTINGS=$PF_OPEN_SETTINGS}
 if [ "$mode" = native ]; then
   timeout $((secs+10)) /target >/dev/null 2>&1 &
 else
   python3 -m http.server 18099 --bind 127.0.0.1 --directory /target >/dev/null 2>&1 &
-  mkdir -p /tmp/ffp; echo 'user_pref("devtools.console.stdout.content", true);' > /tmp/ffp/user.js; MOZ_LOG= firefox-esr --no-remote --new-instance --profile /tmp/ffp "http://127.0.0.1:18099/$XSHOT_QUERY" >/tmp/ff.out 2>&1 &
+  mkdir -p /tmp/ffp; echo 'user_pref("devtools.console.stdout.content", true);' > /tmp/ffp/user.js; MOZ_LOG= firefox-esr --no-remote --new-instance --profile /tmp/ffp "http://127.0.0.1:18099/${XSHOT_QUERY:-}" >/tmp/ff.out 2>&1 &
 fi
 sleep $secs; import -window root /out/$(basename "$out"); [ -f /tmp/ff.out ] && { echo "--- firefox console (last 40) ---"; grep -iE "console|error|panic|JavaScript|wasm" /tmp/ff.out | tail -40; echo "---"; }; echo captured
 EOS
