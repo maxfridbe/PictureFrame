@@ -74,9 +74,26 @@ web-sys = { version = "0.3", features = [
     "HtmlElement",
     "Location",
     "History",
+    "Blob",
+    "File",
+    "FileList",
+    "FileReader",
+    "HtmlInputElement",
+    "DragEvent",
+    "DataTransfer",
+    "IdbFactory",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbDatabase",
+    "IdbTransaction",
+    "IdbObjectStore",
+    "IdbTransactionMode",
+    "Response",
+    "DomException",
 ] }
 web-time = "1"
 wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }

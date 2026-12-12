@@ -47,6 +47,8 @@ mod webserver;
 #[cfg(target_arch = "wasm32")]
 mod web_main;
 #[cfg(target_arch = "wasm32")]
+mod web_photos;
+#[cfg(target_arch = "wasm32")]
 mod web_storage;
 mod widgets;
 

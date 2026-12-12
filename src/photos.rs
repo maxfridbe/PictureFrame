@@ -89,6 +89,40 @@ pub struct DecodeResponse {
     pub result: Result<DecodedPhoto, String>,
 }
 
+// In-browser photo library (wasm32 only): filename -> raw image bytes.
+//
+// Seeded at startup from IndexedDB (see `web_main::spawn_seed_task`),
+// extended by the file picker / drag-and-drop path, and mirrored back to
+// IndexedDB so photos survive a page reload.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    pub static WEB_STORE: std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Inserts (or replaces) raw photo bytes under `name` in the web store.
+#[cfg(target_arch = "wasm32")]
+pub fn web_store_insert(name: &str, bytes: Vec<u8>) {
+    WEB_STORE.with(|s| {
+        s.borrow_mut().insert(name.to_owned(), bytes);
+    });
+}
+
+/// Removes `name` from the web store and deletes its IndexedDB record so the
+/// photo stays gone after a reload.
+#[cfg(target_arch = "wasm32")]
+pub fn web_store_remove(name: &str) {
+    WEB_STORE.with(|s| {
+        s.borrow_mut().remove(name);
+    });
+    let name = name.to_owned();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(e) = crate::web_photos::delete(&name).await {
+            crate::alog(&format!("IndexedDB delete failed for {name}: {e:?}"));
+        }
+    });
+}
+
 /// Manages photo discovery, exact `current_idx`, and 3-slot asynchronous decoding.
 pub struct PhotoQueue {
     /// Ordered list of discovered photo paths.
@@ -107,6 +141,9 @@ pub struct PhotoQueue {
     rx: Receiver<DecodeResponse>,
     /// Which slot (if any) is currently decoding on the worker thread.
     in_flight: Option<DecodeSlot>,
+    /// wasm32 only: inline-decoded result awaiting `try_recv` (no worker thread).
+    #[cfg(target_arch = "wasm32")]
+    web_resp: Option<DecodeResponse>,
 }
 
 impl PhotoQueue {
@@ -140,6 +177,8 @@ impl PhotoQueue {
             tx: req_tx,
             rx: res_rx,
             in_flight: None,
+            #[cfg(target_arch = "wasm32")]
+            web_resp: None,
         };
         queue.rescan(photo_dir, order, hidden);
         queue
@@ -160,6 +199,13 @@ impl PhotoQueue {
         self.current_idx = 0;
 
         let root = Path::new(photo_dir);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No filesystem in the browser: the queue mirrors the IndexedDB-
+            // backed web store (seeded by index.html before `start()`).
+            let names: Vec<String> = WEB_STORE.with(|s| s.borrow().keys().cloned().collect());
+            self.paths = names.into_iter().map(PathBuf::from).collect();
+        }
         collect_images(root, &mut self.paths);
         if !hidden.is_empty() {
             self.paths.retain(|p| {
@@ -202,10 +248,20 @@ impl PhotoQueue {
                 break;
             }
         }
-        if let Some(path) = target
-            && fs::remove_file(&path).is_ok() {
+        if let Some(path) = target {
+            #[cfg(not(target_arch = "wasm32"))]
+            if fs::remove_file(&path).is_ok() {
                 deleted = true;
             }
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Bytes live in IndexedDB; delete its record. `path` is only
+                // meaningful as the filename key on web.
+                let _ = path;
+                web_store_remove(name);
+                deleted = true;
+            }
+        }
         self.paths
             .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
         if !self.paths.is_empty() {
@@ -274,16 +330,41 @@ impl PhotoQueue {
             DecodeSlot::Prev => (self.current_idx + len - 1) % len,
         };
         let path = self.paths[idx].clone();
-        self.in_flight = Some(slot);
-        let _ = self.tx.send(DecodeRequest {
-            generation: self.generation,
-            slot,
-            path,
-        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No worker thread on web: decode inline from the IndexedDB-backed
+            // store and deliver through the same try_recv interface.
+            self.in_flight = Some(slot);
+            let generation = self.generation;
+            let result = decode_web_bytes(&path).map_err(|e| format!("{e:#}"));
+            self.web_resp = Some(DecodeResponse {
+                generation,
+                slot,
+                result,
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.in_flight = Some(slot);
+            let _ = self.tx.send(DecodeRequest {
+                generation: self.generation,
+                slot,
+                path,
+            });
+        }
     }
 
     /// Polls for a completed background decode without blocking.
     pub fn try_recv(&mut self) -> Option<(DecodeSlot, Result<DecodedPhoto, String>)> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(resp) = self.web_resp.take() {
+            if resp.generation != self.generation {
+                return None;
+            }
+            self.in_flight = None;
+            return Some((resp.slot, resp.result));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         while let Ok(resp) = self.rx.try_recv() {
             if resp.generation != self.generation {
                 continue;
@@ -322,23 +403,96 @@ fn decoder_loop(
 
 /// Recursively collects candidate image paths, skipping hidden files/dirs.
 fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
+    #[cfg(target_arch = "wasm32")]
+    {
+        // No filesystem in the browser; photos live in the web store.
+        let _ = (dir, out);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
         };
-        if name.starts_with('.') {
-            continue;
-        }
-        if path.is_dir() {
-            collect_images(&path, out);
-        } else if path.is_file() && is_supported_extension(&path) {
-            out.push(path);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                collect_images(&path, out);
+            } else if path.is_file() && is_supported_extension(&path) {
+                out.push(path);
+            }
         }
     }
+}
+
+/// Decodes a browser photo from the IndexedDB-backed web store (wasm32 only):
+/// magic-byte format detection, best-effort EXIF orientation/date from memory,
+/// and the same 1920px downscale as the native path. No thumbnail cache on web.
+#[cfg(target_arch = "wasm32")]
+fn decode_web_bytes(path: &Path) -> Result<DecodedPhoto> {
+    let t0 = Instant::now();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo")
+        .to_owned();
+    let bytes = WEB_STORE
+        .with(|s| s.borrow().get(&name).cloned())
+        .ok_or_else(|| anyhow::anyhow!("web store missing {name}"))?;
+
+    // Best-effort EXIF from the in-memory bytes.
+    let (orientation, taken_date) = {
+        let mut cursor = std::io::Cursor::new(bytes.clone());
+        match exif::Reader::new().read_from_container(&mut cursor) {
+            Ok(exif) => {
+                let o = exif
+                    .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                    .and_then(|f| f.value.get_uint(0))
+                    .unwrap_or(1);
+                let d = exif
+                    .get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
+                    .or_else(|| exif.get_field(exif::Tag::DateTimeDigitized, exif::In::PRIMARY))
+                    .or_else(|| exif.get_field(exif::Tag::DateTime, exif::In::PRIMARY))
+                    .map(|f| f.display_value().to_string());
+                (o, d.as_deref().and_then(parse_exif_date_str))
+            }
+            Err(_) => (1, None),
+        }
+    };
+    let taken_date = taken_date.or_else(|| parse_date_from_filename(&name));
+
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to detect web photo format")?;
+    reader.no_limits();
+    let img = reader.decode().context("failed to decode web photo")?;
+    let oriented = apply_exif_orientation(img, orientation);
+    let resized = if oriented.width() > MAX_DECODE_DIM || oriented.height() > MAX_DECODE_DIM {
+        oriented.resize(MAX_DECODE_DIM, MAX_DECODE_DIM, FilterType::Triangle)
+    } else {
+        oriented
+    };
+
+    let rgba_img = resized.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+    log::info!(
+        "Decoded web photo {name} ({width}x{height}) in {:.2}s",
+        t0.elapsed().as_secs_f32()
+    );
+
+    Ok(DecodedPhoto {
+        name,
+        width,
+        height,
+        rgba: rgba_img.into_raw(),
+        taken_date,
+        camera_model: None,
+    })
 }
 
 /// Checks if a path has a known image extension (case-insensitive).
