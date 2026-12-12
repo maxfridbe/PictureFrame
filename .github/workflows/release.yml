@@ -20,21 +20,8 @@ jobs:
       - name: Compute YY.MMDD.## version
         id: ver
         run: |
-          YY=$(date -u +%y)
-          MMDD=$(date -u +%m%d)
-          PREFIX="${YY}.${MMDD}"
-          LAST=$(git tag -l "${PREFIX}.*" | sort -V | tail -n 1)
-          if [ -z "$LAST" ]; then
-            SEQ="01"
-          else
-            NUM=$(echo "$LAST" | awk -F. '{print $3}')
-            SEQ=$(printf "%02d" $((10#$NUM + 1)))
-          fi
-          VERSION="${PREFIX}.${SEQ}"
-          MM=$(date -u +%m)
-          DD=$(date -u +%d)
-          PATCH=$((10#$DD * 10 + 10#$SEQ))
-          CARGO_VER="$((10#$YY)).$((10#$MM)).${PATCH}"
+          VERSION=$(bash scripts/version.sh)
+          CARGO_VER=$(bash scripts/version.sh --cargo)
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "cargo_ver=${CARGO_VER}" >> "$GITHUB_OUTPUT"
           echo "Building PictureFrame version ${VERSION} (cargo ${CARGO_VER})"
@@ -42,6 +29,7 @@ jobs:
       - name: Inject version into Cargo.toml
         run: |
           sed -i '0,/^version = .*/s//version = "${{ steps.ver.outputs.cargo_ver }}"/' Cargo.toml
+          echo "PF_VERSION=${{ steps.ver.outputs.version }}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain & Android targets
         uses: dtolnay/rust-toolchain@stable

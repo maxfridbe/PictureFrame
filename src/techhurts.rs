@@ -783,9 +783,3 @@ async fn download_goes_hires_web(shared: &Arc<Mutex<HiResShared>>) -> Result<()>
     }
     Ok(())
 }
-
-/// Web fallback: GOES hi-res download via ureq is unavailable in the browser.
-#[cfg(target_arch = "wasm32")]
-fn download_goes_hires(_shared: &Arc<Mutex<HiResShared>>) -> Result<()> {
-    bail!("satellite imagery unavailable in browser")
-}

@@ -1,0 +1,66 @@
+name: Build & Release Linux x86_64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute YY.MMDD.## version
+        id: ver
+        run: |
+          VERSION=$(bash scripts/version.sh)
+          CARGO_VER=$(bash scripts/version.sh --cargo)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "cargo_ver=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          echo "Building PictureFrame Linux version ${VERSION} (cargo ${CARGO_VER})"
+
+      - name: Inject version into Cargo.toml
+        run: |
+          sed -i '0,/^version = .*/s//version = "${{ steps.ver.outputs.cargo_ver }}"/' Cargo.toml
+          echo "PF_VERSION=${{ steps.ver.outputs.version }}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev pkg-config
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-linux-
+
+      - name: Build Linux binary
+        run: |
+          cargo build --release --features linux --bin picture-frame
+          cp target/release/picture-frame "PictureFrame-${{ steps.ver.outputs.version }}-linux-x86_64"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}-linux
+          name: PictureFrame ${{ steps.ver.outputs.version }} (Linux)
+          generate_release_notes: true
+          files: |
+            PictureFrame-${{ steps.ver.outputs.version }}-linux-x86_64

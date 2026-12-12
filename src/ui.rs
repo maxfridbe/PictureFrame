@@ -1263,6 +1263,13 @@ fn draw_tab_device(
         });
     });
     ui.add_space(6.0);
+    // Build version (yy.mmdd.## for releases, yy.mmdd.00-dev for local builds).
+    ui.label(
+        RichText::new(format!("PictureFrame v{}", crate::APP_VERSION))
+            .size(13.0)
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         for preset in [
             "Picture Frame",

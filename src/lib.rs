@@ -3,6 +3,10 @@
 //! Fullscreen Rust picture frame for Android with Ken Burns move-fade transitions,
 //! interactive card-view horizontal swiping, background-inverting clock, and press-and-hold UI.
 
+/// Build version injected by `build.rs`: `yy.mmdd.##` for releases,
+/// `yy.mmdd.00-dev` for local builds (see `scripts/version.sh`).
+pub const APP_VERSION: &str = env!("PF_VERSION");
+
 mod calendar_ui;
 mod config;
 mod frame_loop;
