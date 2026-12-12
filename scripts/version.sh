@@ -13,23 +13,23 @@ cd "$(dirname "$0")/.."
 YY=$(date -u +%y)
 MMDD=$(date -u +%m%d)
 PREFIX="${YY}.${MMDD}"
-# Only consider tags matching EXACTLY YY.MMDD.NN (two-digit sequence).
-# Tags like "26.1212.01-linux" or "v26.1212.01" must not break the sequence.
-LAST=$(git tag -l "${PREFIX}.*" 2>/dev/null | grep -E "^${PREFIX}\.[0-9]{2}$" | sort -V | tail -n 1)
-if [ -z "$LAST" ]; then
-  SEQ="01"
+# Only tags matching EXACTLY YY.MMDD.NN (two-digit sequence) count.
+# If HEAD already carries such a tag, that tag IS the version (so the three
+# workflows agree even if one of them created the tag first). Otherwise the
+# next sequence is one higher than the newest such tag for today.
+HEAD_TAG=$( { git tag --points-at HEAD 2>/dev/null || true; } | grep -E "^${PREFIX}\.[0-9]{2}$" | sort -V | tail -n 1 || true)
+if [ -n "$HEAD_TAG" ]; then
+  VERSION="$HEAD_TAG"
 else
-  NUM=$(echo "$LAST" | awk -F. '{print $3}')
-  SEQ=$(printf "%02d" $((10#$NUM + 1)))
+  LAST=$( { git tag -l "${PREFIX}.*" 2>/dev/null || true; } | grep -E "^${PREFIX}\.[0-9]{2}$" | sort -V | tail -n 1 || true)
+  if [ -z "$LAST" ]; then
+    SEQ="01"
+  else
+    NUM=$(echo "$LAST" | awk -F. '{print $3}')
+    SEQ=$(printf "%02d" $((10#$NUM + 1)))
+  fi
+  VERSION="${PREFIX}.${SEQ}"
 fi
-VERSION="${PREFIX}.${SEQ}"
-
-# LIMITATION (documented, not fixed): pages.yml, release.yml and
-# linux-release.yml each call this script on the same push and get the same
-# value only as long as no new tag was created in between (e.g. by the Android
-# release job). If the Android job tags first, the Linux/Pages jobs would
-# compute the next sequence number. A shared "version" artifact between jobs
-# would fix it; out of scope here.
 
 if [ "${1:-}" = "--cargo" ]; then
   MM=$(date -u +%m)

@@ -36,5 +36,5 @@ with reason, **NOT verified** = code exists but no on-target evidence yet.
   (no audio sink in the test container), SomaFM stream (403 from test net).
 - GitHub Actions workflows (release.yml, pages.yml, linux-release.yml) not
   executed on GitHub; Pages build steps reproduced locally only.
-- Versioning limitation: the three workflows only agree on the version while
-  no tag is created in between (documented in `scripts/version.sh`).
+- Versioning: `version.sh` reuses the exact `YY.MMDD.NN` tag at HEAD when one
+  exists, so the three workflows agree even if the Android job tags first.
