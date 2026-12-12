@@ -540,9 +540,165 @@ pub fn draw_calendar_fullscreen(
 
                     ui.add_space(16.0);
 
-                    if view != CalView::Week {
-                        // Day/Month/Year bodies land in later steps; show a
-                        // placeholder that proves the switcher + navigation.
+                    if view == CalView::Day {
+                        // --- Day view: list of the focused day's events ---
+                        let mut open_editor_for: Option<EventEditor> = None;
+                        let mut day_indices: Vec<usize> = Vec::new();
+                        for (idx, ev) in events.iter().enumerate() {
+                            if let Some((d, _)) = parse_event_datetime(&ev.when, now_local) {
+                                if d == focus {
+                                    day_indices.push(idx);
+                                }
+                            }
+                        }
+
+                        let avail = ui.available_size();
+                        let card_w = (avail.x * 0.62).clamp(420.0, avail.x);
+                        let card_h = avail.y;
+                        let inner_w = card_w - 32.0;
+
+                        Frame::none()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgb(226, 232, 240),
+                            ))
+                            .rounding(Rounding::same(14.0))
+                            .inner_margin(Margin::symmetric(16.0, 14.0))
+                            .show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(card_w - 32.0, card_h - 28.0));
+                                ui.set_max_size(Vec2::new(card_w - 32.0, card_h - 28.0));
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    // Header: weekday + date + "+" add button
+                                    ui.horizontal(|ui| {
+                                        let is_today = focus == today;
+                                        if is_today {
+                                            Frame::none()
+                                                .fill(Color32::from_rgb(59, 130, 246))
+                                                .rounding(Rounding::same(16.0))
+                                                .inner_margin(Margin::symmetric(10.0, 2.0))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(focus.format("%a").to_string())
+                                                            .size(22.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(focus.format("%a").to_string())
+                                                    .size(22.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(55, 65, 81)),
+                                            );
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(focus.format("%b %d, %Y").to_string())
+                                                .size(24.0)
+                                                .strong()
+                                                .color(Color32::from_rgb(17, 24, 39)),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let cnt_lbl = if day_indices.len() == 1 {
+                                                    "1 event".to_owned()
+                                                } else {
+                                                    format!("{} events", day_indices.len())
+                                                };
+                                                ui.label(
+                                                    RichText::new(cnt_lbl)
+                                                        .size(13.0)
+                                                        .color(Color32::from_rgb(107, 114, 128)),
+                                                );
+                                                ui.add_space(6.0);
+                                                let add_btn = egui::Button::new(
+                                                    RichText::new("+")
+                                                        .size(18.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(75, 85, 99)),
+                                                )
+                                                .fill(Color32::from_rgb(243, 244, 246))
+                                                .rounding(Rounding::same(14.0))
+                                                .min_size(Vec2::splat(28.0));
+                                                if ui.add(add_btn).clicked() {
+                                                    open_editor_for = Some(EventEditor {
+                                                        index: None,
+                                                        when: focus
+                                                            .format("%a, %b %d")
+                                                            .to_string(),
+                                                        title: String::new(),
+                                                        subtitle: String::new(),
+                                                        badge: "calendar".to_owned(),
+                                                        active_field: EditorField::Title,
+                                                        shift: false,
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(12.0);
+
+                                    // Event list
+                                    ScrollArea::vertical()
+                                        .id_salt("cal_day_view_scroll")
+                                        .max_height(card_h - 96.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width(inner_w);
+                                            if day_indices.is_empty() {
+                                                ui.add_space(36.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.label(
+                                                        RichText::new("No events on this day")
+                                                            .size(15.0)
+                                                            .color(Color32::from_rgb(
+                                                                156, 163, 175,
+                                                            )),
+                                                    );
+                                                });
+                                            } else {
+                                                for &ev_idx in &day_indices {
+                                                    let ev = &events[ev_idx];
+                                                    let (fill, stripe) = EVENT_PALETTE
+                                                        [ev_idx % EVENT_PALETTE.len()];
+                                                    let highlighted = state
+                                                        .highlight_title
+                                                        .as_deref()
+                                                        .is_some_and(|h| h == ev.title);
+                                                    if draw_event_pill(
+                                                        ui,
+                                                        ev,
+                                                        fill,
+                                                        stripe,
+                                                        inner_w,
+                                                        highlighted,
+                                                    ) {
+                                                        open_editor_for = Some(EventEditor {
+                                                            index: Some(ev_idx),
+                                                            when: ev.when.clone(),
+                                                            title: ev.title.clone(),
+                                                            subtitle: ev.subtitle.clone(),
+                                                            badge: ev.badge.clone(),
+                                                            active_field: EditorField::Title,
+                                                            shift: false,
+                                                        });
+                                                    }
+                                                    ui.add_space(8.0);
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+
+                        if let Some(ed) = open_editor_for {
+                            state.editor = Some(ed);
+                        }
+                    } else if view != CalView::Week {
+                        // Month/Year bodies land in later steps.
                         ui.vertical_centered(|ui| {
                             ui.add_space(120.0);
                             ui.label(
