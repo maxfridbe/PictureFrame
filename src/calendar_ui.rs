@@ -51,6 +51,8 @@ enum DragPhase {
     Pending,
     /// The swipe is engaged; content follows the finger.
     Dragging,
+    /// Button released; content animates from its released offset back to rest.
+    Settling,
 }
 
 /// Horizontal swipe/drag gesture state.
@@ -69,6 +71,10 @@ const SWIPE_ENGAGE_PX: f32 = 12.0;
 const SWIPE_MAX_OFFSET_PX: f32 = 260.0;
 /// Top of the swipeable body region (below the two-row header bar).
 const SWIPE_BODY_TOP_PX: f32 = 130.0;
+/// Per-frame easing factor for the settle animation on release.
+const SETTLE_EASING: f32 = 0.82;
+/// Offsets below this (px) are considered settled.
+const SETTLE_EPSILON_PX: f32 = 0.5;
 
 /// Persistent state for the fullscreen Skylight-style calendar view.
 #[derive(Debug, Default)]
@@ -402,13 +408,27 @@ fn update_swipe(ctx: &egui::Context, state: &mut CalendarModalState) -> Option<c
                     let dy = p.y - state.drag.origin.y;
                     decision = Some(cal_dates::swipe_decision(dx, dy));
                 }
-                // Spring back: content returns to rest on release.
-                state.drag.phase = DragPhase::Idle;
-                state.drag.offset = 0.0;
+                // Settle: content animates from its released offset back to
+                // rest; animation continues while frames are requested.
+                state.drag.phase = DragPhase::Settling;
                 return decision;
             } else if let Some(p) = pos {
                 let dx = p.x - state.drag.origin.x;
                 state.drag.offset = dx.clamp(-SWIPE_MAX_OFFSET_PX, SWIPE_MAX_OFFSET_PX);
+            }
+        }
+        DragPhase::Settling => {
+            if pressed && pos.is_some_and(|p| p.y >= SWIPE_BODY_TOP_PX) {
+                // A new press interrupts the settle and starts a fresh gesture.
+                state.drag.origin = pos.unwrap();
+                state.drag.phase = DragPhase::Pending;
+                state.drag.offset = 0.0;
+            } else if state.drag.offset.abs() <= SETTLE_EPSILON_PX {
+                state.drag.phase = DragPhase::Idle;
+                state.drag.offset = 0.0;
+            } else {
+                state.drag.offset *= SETTLE_EASING;
+                ctx.request_repaint();
             }
         }
     }
