@@ -1020,8 +1020,12 @@ pub fn draw_calendar_fullscreen(
                             state.view = CalView::Day;
                         }
                     } else if view == CalView::Year {
-                        // --- Year view: 4x3 grid of months, each with a mini day grid;
-                        // event days are coloured, today gets the blue pill.
+                        // --- Year view: 4x3 grid of month cards; each card shows the
+                        // month name on its own line at the top and the day grid below,
+                        // using the full card width. Today gets a light-blue highlight
+                        // (numbers stay readable); days with events get a coloured dot
+                        // under the number; the current month gets a blue border and a
+                        // blue name. ---
                         let year = focus.year();
 
                         // Bucket event indices per (month, day) within the focused year.
@@ -1073,122 +1077,153 @@ pub fn draw_calendar_fullscreen(
                                                 Vec2::new(cell_w - 24.0, cell_h - 20.0),
                                                 Sense::click(),
                                             );
-                                            ui.allocate_new_ui(
-                                                egui::UiBuilder::new().max_rect(cell_rect),
-                                                |ui| {
-                                                let inner_w = ui.available_width();
-                                                let inner_h = ui.available_height();
-                                                // Month name (current month gets the blue pill).
-                                                let name = month_start.format("%B").to_string();
+                                            // Month name at the top of the card, centred,
+                                            // on its own line above the day grid. Drawn
+                                            // with the painter at an explicit position so
+                                            // it cannot drift into the grid.
+                                            let inner_w = cell_rect.width();
+                                            ui.painter().text(
+                                                Pos2::new(
+                                                    cell_rect.min.x + inner_w / 2.0,
+                                                    cell_rect.min.y + 13.0,
+                                                ),
+                                                Align2::CENTER_CENTER,
+                                                month_start.format("%B").to_string(),
+                                                egui::FontId::new(
+                                                    15.0,
+                                                    egui::FontFamily::Proportional,
+                                                ),
                                                 if is_current_month {
-                                                    Frame::none()
-                                                        .fill(Color32::from_rgb(59, 130, 246))
-                                                        .rounding(Rounding::same(13.0))
-                                                        .inner_margin(Margin::symmetric(
-                                                            10.0, 2.0,
-                                                        ))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(name)
-                                                                    .size(16.0)
-                                                                    .strong()
-                                                                    .color(Color32::WHITE),
-                                                            );
-                                                        });
+                                                    Color32::from_rgb(37, 99, 235)
                                                 } else {
-                                                    ui.label(
-                                                        RichText::new(name)
-                                                            .size(16.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(
-                                                                55, 65, 81,
-                                                            )),
-                                                    );
-                                                }
-                                                ui.add_space(6.0);
-                                                // Mini day grid: 7 columns, event days
-                                                // coloured, today as a blue pill.
-                                                let n_days = cal_dates::days_in_month(
-                                                    year, month,
-                                                ) as usize;
-                                                let leading = cal_dates::weekday_mon0(
-                                                    month_start,
-                                                ) as usize;
-                                                let n_rows =
-                                                    (leading + n_days).div_ceil(7).max(4);
-                                                let grid_w = inner_w.min(
-                                                    inner_h - 6.0 - 20.0,
-                                                );
-                                                let cell_wd = grid_w / 7.0;
-                                                let cell_ht = (inner_h - 6.0 - 20.0)
-                                                    / n_rows as f32;
-                                                let day_font =
-                                                    egui::FontId::new(10.0, egui::FontFamily::Proportional);
-                                                let base_y = ui.cursor().min.y;
-                                                for r in 0..n_rows {
-                                                    for c in 0..7 {
-                                                        let day_num =
-                                                            r as i32 * 7 + c + 1 - leading as i32;
-                                                        if day_num < 1
-                                                            || day_num > n_days as i32
-                                                        {
-                                                            continue;
-                                                        }
-                                                        let d = day_num as usize;
-                                                        let day_date = month_start
-                                                            + ChronoDuration::days(
-                                                                d as i64 - 1,
-                                                            );
-                                                        let is_today = day_date == today;
-                                                        let ev_days =
-                                                            !month_day_events[month as usize - 1]
-                                                                [d - 1].is_empty();
-                                                        let x = ui.min_rect().min.x
-                                                            + c as f32 * cell_wd;
-                                                        let y = base_y
-                                                            + r as f32 * cell_ht;
-                                                        let center = Pos2::new(
-                                                            x + cell_wd / 2.0,
-                                                            y + cell_ht / 2.0,
+                                                    Color32::from_rgb(55, 65, 81)
+                                                },
+                                            );
+                                            // Day grid below the name, spanning the full
+                                            // card width. The bottom-right (December) card
+                                            // keeps its grid clear of the round "+" FAB in
+                                            // the screen corner.
+                                            let grid_top = cell_rect.min.y + 28.0;
+                                            let mut grid_right = cell_rect.max.x;
+                                            let mut grid_bottom = cell_rect.max.y;
+                                            if row == 2 && col == 3 {
+                                                grid_right -= 64.0;
+                                                grid_bottom -= 48.0;
+                                            }
+                                            let grid_w =
+                                                (grid_right - cell_rect.min.x).max(0.0);
+                                            let grid_h =
+                                                (grid_bottom - grid_top).max(0.0);
+                                            let n_days = cal_dates::days_in_month(
+                                                year, month,
+                                            ) as usize;
+                                            let leading = cal_dates::weekday_mon0(
+                                                month_start,
+                                            ) as usize;
+                                            let n_rows =
+                                                (leading + n_days).div_ceil(7).max(4);
+                                            let cell_wd = grid_w / 7.0;
+                                            let cell_ht =
+                                                (grid_h / n_rows as f32).clamp(12.0, 30.0);
+                                            let day_font = egui::FontId::new(
+                                                (cell_ht * 0.5).clamp(10.0, 14.0),
+                                                egui::FontFamily::Proportional,
+                                            );
+                                            let start_y = grid_top
+                                                + ((grid_h - cell_ht * n_rows as f32)
+                                                    / 2.0)
+                                                .max(0.0);
+                                            for r in 0..n_rows {
+                                                for c in 0..7 {
+                                                    let day_num = r as i32 * 7
+                                                        + c
+                                                        + 1
+                                                        - leading as i32;
+                                                    if day_num < 1
+                                                        || day_num > n_days as i32
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let d = day_num as usize;
+                                                    let day_date = month_start
+                                                        + ChronoDuration::days(
+                                                            d as i64 - 1,
                                                         );
-                                                        let cell = Rect::from_center_size(
-                                                            center,
-                                                            Vec2::new(
-                                                                cell_wd - 2.0,
-                                                                cell_ht - 1.0,
+                                                    let is_today = day_date == today;
+                                                    let ev_stripe = month_day_events
+                                                        [month as usize - 1]
+                                                        [d - 1]
+                                                        .first()
+                                                        .map(|&idx| {
+                                                            let (_, stripe) = EVENT_PALETTE
+                                                                [idx
+                                                                    % EVENT_PALETTE
+                                                                        .len()];
+                                                            stripe
+                                                        });
+                                                    let x = cell_rect.min.x
+                                                        + c as f32 * cell_wd;
+                                                    let y =
+                                                        start_y + r as f32 * cell_ht;
+                                                    let center = Pos2::new(
+                                                        x + cell_wd / 2.0,
+                                                        y + cell_ht / 2.0,
+                                                    );
+                                                    let cell = Rect::from_center_size(
+                                                        center,
+                                                        Vec2::new(
+                                                            cell_wd - 2.0,
+                                                            cell_ht - 1.0,
+                                                        ),
+                                                    );
+                                                    if is_today {
+                                                        // Light-blue highlight; the number
+                                                        // stays readable.
+                                                        ui.painter().rect_filled(
+                                                            cell,
+                                                            Rounding::same(4.0),
+                                                            Color32::from_rgb(
+                                                                219, 234, 254,
                                                             ),
                                                         );
+                                                    }
+                                                    let num_y = if ev_stripe.is_some() {
+                                                        center.y - 2.0
+                                                    } else {
+                                                        center.y
+                                                    };
+                                                    ui.painter().text(
+                                                        Pos2::new(center.x, num_y),
+                                                        Align2::CENTER_CENTER,
+                                                        d.to_string(),
+                                                        day_font.clone(),
                                                         if is_today {
-                                                            ui.painter().rect_filled(
-                                                                cell,
-                                                                Rounding::same(4.0),
-                                                                Color32::from_rgb(59, 130, 246),
-                                                            );
-                                                        } else if ev_days {
-                                                            let (_, stripe) = EVENT_PALETTE
-                                                                [month_day_events[month as usize - 1]
-                                                                    [d - 1][0]
-                                                                    % EVENT_PALETTE.len()];
-                                                            ui.painter().rect_filled(
-                                                                cell,
-                                                                Rounding::same(4.0),
-                                                                stripe,
-                                                            );
-                                                        }
-                                                        ui.painter().text(
-                                                            center,
-                                                            Align2::CENTER_CENTER,
-                                                            format!("{}", d),
-                                                            day_font.clone(),
-                                                            if is_today || ev_days {
-                                                                Color32::WHITE
-                                                            } else {
-                                                                Color32::from_rgb(75, 85, 99)
-                                                            },
+                                                            Color32::from_rgb(
+                                                                30, 64, 175,
+                                                            )
+                                                        } else {
+                                                            Color32::from_rgb(
+                                                                75, 85, 99,
+                                                            )
+                                                        },
+                                                    );
+                                                    if let Some(stripe) = ev_stripe {
+                                                        // Coloured dot under the number
+                                                        // marks event days.
+                                                        ui.painter().circle_filled(
+                                                            Pos2::new(
+                                                                center.x,
+                                                                center.y
+                                                                    + cell_ht
+                                                                        / 2.0
+                                                                    - 3.0,
+                                                            ),
+                                                            2.0,
+                                                            stripe,
                                                         );
                                                     }
                                                 }
-                                            });
+                                            }
                                             if resp.clicked() {
                                                 pending_month = Some(month);
                                             }
