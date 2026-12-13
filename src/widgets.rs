@@ -526,6 +526,12 @@ impl WidgetState {
             .and_then(|m| m.modified().ok());
     }
 
+    /// TEST HOOK: opens the fullscreen calendar in the given view (used by the
+    /// xdotool screenshot/swipe checks); otherwise behaves like `open_view`.
+    pub fn open_calendar_view(&mut self, view: crate::calendar_dates::CalView) {
+        self.calendar_modal.open_view_with(view);
+    }
+
     /// Opens the fullscreen week calendar directly to the date/week of a newly imported `.ics` event.
     pub fn open_calendar_to_event(
         &mut self,

@@ -334,6 +334,17 @@ pub fn run_linux() {
         st.overlay_mode = crate::ui::OverlayMode::Config;
         st.ui_state.tab = crate::ui::SettingsTab::Device;
     }
+    // TEST HOOK: PF_OPEN_CALENDAR=day|week|month|year opens the fullscreen
+    // calendar directly in that view on the first frame (automated checks).
+    if let Ok(v) = std::env::var("PF_OPEN_CALENDAR") {
+        let view = match v.as_str() {
+            "day" => crate::calendar_dates::CalView::Day,
+            "month" => crate::calendar_dates::CalView::Month,
+            "year" => crate::calendar_dates::CalView::Year,
+            _ => crate::calendar_dates::CalView::Week,
+        };
+        st.widget_state.open_calendar_view(view);
+    }
 
     event_loop
         .run_app(&mut App {

@@ -67,8 +67,8 @@ struct SwipeDrag {
 const SWIPE_ENGAGE_PX: f32 = 12.0;
 /// Clamp for how far the content may follow the finger.
 const SWIPE_MAX_OFFSET_PX: f32 = 260.0;
-/// Top of the swipeable body region (below the header bar).
-const SWIPE_BODY_TOP_PX: f32 = 90.0;
+/// Top of the swipeable body region (below the two-row header bar).
+const SWIPE_BODY_TOP_PX: f32 = 130.0;
 
 /// Persistent state for the fullscreen Skylight-style calendar view.
 #[derive(Debug, Default)]
@@ -92,10 +92,16 @@ pub struct CalendarModalState {
 impl CalendarModalState {
     /// Opens the fullscreen calendar view in Week mode anchored to the current week.
     pub fn open_view(&mut self) {
+        self.open_view_with(CalView::Week);
+    }
+
+    /// Opens the fullscreen calendar view anchored to the current week, starting in `view`.
+    /// Used by the automated screenshot test hook; behaves identically to `open_view`.
+    pub fn open_view_with(&mut self, view: CalView) {
         self.open = true;
         self.week_offset = 0;
         self.focus = None;
-        self.view = CalView::Week;
+        self.view = view;
         self.highlight_title = None;
         self.editor = None;
     }
@@ -478,7 +484,7 @@ pub fn draw_calendar_fullscreen(
                     ui.set_min_size(screen.size() - Vec2::new(56.0, 40.0));
                     ui.set_max_size(screen.size() - Vec2::new(56.0, 40.0));
 
-                    // --- Top Header Bar ---
+                    // --- Top Header Bar (row 1: date/time + Close/Today) ---
                     ui.horizontal(|ui| {
                         let date_hdr = now_local.format("%B %d").to_string();
                         let hour12 = now_local.hour12().1;
@@ -530,50 +536,54 @@ pub fn draw_calendar_fullscreen(
                                 state.focus = Some(today);
                                 state.week_offset = 0;
                             }
+                        });
+                    });
 
-                            // View switcher: Day / Week / Month / Year pills
-                            Frame::none()
-                                .fill(Color32::WHITE)
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
-                                .rounding(Rounding::same(21.0))
-                                .inner_margin(Margin::symmetric(6.0, 4.0))
-                                .show(ui, |ui| {
-                                    ui.with_layout(
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            for v in CalView::ALL {
-                                                let active = v == view;
-                                                let btn = egui::Button::new(
-                                                    RichText::new(v.label())
-                                                        .size(15.0)
-                                                        .strong()
-                                                        .color(if active {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            Color32::from_rgb(55, 65, 81)
-                                                        }),
-                                                )
-                                                .fill(if active {
-                                                    Color32::from_rgb(59, 130, 246)
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                })
-                                                .rounding(Rounding::same(15.0))
-                                                .min_size(Vec2::new(72.0, 34.0));
-                                                if ui.add(btn).clicked() && !active {
-                                                    state.view = v;
-                                                    if v != CalView::Week
-                                                        && state.focus.is_none()
-                                                    {
-                                                        state.focus = Some(week_start);
-                                                    }
+                    // --- Header row 2: view switcher + period navigation ---
+                    ui.horizontal(|ui| {
+                        // View switcher: Day / Week / Month / Year pills
+                        Frame::none()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
+                            .rounding(Rounding::same(21.0))
+                            .inner_margin(Margin::symmetric(6.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        for v in CalView::ALL {
+                                            let active = v == view;
+                                            let btn = egui::Button::new(
+                                                RichText::new(v.label())
+                                                    .size(15.0)
+                                                    .strong()
+                                                    .color(if active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_rgb(55, 65, 81)
+                                                    }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgb(59, 130, 246)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .rounding(Rounding::same(15.0))
+                                            .min_size(Vec2::new(72.0, 34.0));
+                                            if ui.add(btn).clicked() && !active {
+                                                state.view = v;
+                                                if v != CalView::Week
+                                                    && state.focus.is_none()
+                                                {
+                                                    state.focus = Some(week_start);
                                                 }
                                             }
-                                        },
-                                    );
-                                });
-                            ui.add_space(10.0);
+                                        }
+                                    },
+                                );
+                            });
 
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // Period navigation pill: < range >
                             Frame::none()
                                 .fill(Color32::WHITE)
@@ -624,7 +634,7 @@ pub fn draw_calendar_fullscreen(
                         });
                     });
 
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
 
                     // Body region; follows the finger horizontally during a swipe drag.
                     let mut body_rect = ui.available_rect_before_wrap();

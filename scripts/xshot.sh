@@ -3,6 +3,10 @@
 # xshot.sh web DIST OUT.png [SECS]     - serve DIST, open it in Firefox (non-headless, inside Xvfb, WebGL via llvmpipe), screenshot
 # Needs localhost/pf-xvfb (pf-build + xvfb, mesa, imagemagick; firefox from the host is NOT used).
 set -euo pipefail
+if [ "$#" -lt 3 ]; then
+  echo "usage: scripts/xshot.sh native|web TARGET OUT.png [SECS]" >&2
+  exit 0
+fi
 mode=$1; target=$(readlink -f "$2"); out=$(readlink -f "$3" 2>/dev/null || echo "$3"); secs=${4:-8}
 outdir=$(dirname "$out"); mkdir -p "$outdir"
 inner=$(mktemp -p "$outdir" xshot-inner.XXXX.sh)
