@@ -87,7 +87,7 @@ use crate::photos::{DecodeSlot, DecodedPhoto, PhotoQueue};
 #[cfg(target_os = "android")]
 use crate::radio::{AlarmRinger, RadioPlayer};
 #[cfg(target_os = "android")]
-use crate::renderer::{CARD_GAP_PX, CLOCK_FBO_H, CLOCK_FBO_W, Slide, SlideRenderer};
+use crate::renderer::SlideRenderer;
 #[cfg(target_os = "android")]
 use crate::ui::{GestureEvent, OverlayMode, UiAction};
 #[cfg(target_os = "android")]
@@ -326,13 +326,6 @@ pub fn android_main(app: AndroidApp) {
     let mut gfx = gfx::Gfx::new();
     let mut surface: Option<egl::Surface> = None;
 
-    // Kept across iterations so the post-loop cleanup below can destroy GPU
-    // textures even when the loop ends via break (UiAction::Quit).
-    let mut exit_outgoing: Option<Slide> = None;
-    let mut exit_prev: Option<Slide> = None;
-    let mut exit_curr: Option<Slide> = None;
-    let mut exit_next: Option<Slide> = None;
-
     // Region C/D logic lives in FrameState::draw_frame / after_frame
     // (src/frame_loop.rs); the loop below only does Android window/poll
     // handling (A), touch drain (B), the EGL swap, and cleanup.
@@ -466,7 +459,9 @@ pub fn android_main(app: AndroidApp) {
                             _ => None,
                         };
                         if let Some(phase) = phase {
-                            pending_gesture = st.on_pointer(phase, x, y, modal_open, gfx.width);
+                            if let Some(g) = st.on_pointer(phase, x, y, modal_open, gfx.width) {
+                                pending_gesture = Some(g);
+                            }
                         }
                     } else {
                         st.hold.cancel();
@@ -563,28 +558,22 @@ pub fn android_main(app: AndroidApp) {
         if elapsed_frame < FRAME_INTERVAL {
             std::thread::sleep(FRAME_INTERVAL - elapsed_frame);
         }
-
-        // Hand the slide slots to the post-loop cleanup bindings.
-        exit_outgoing = st.outgoing.take();
-        exit_prev = st.prev_slide.take();
-        exit_curr = st.current.take();
-        exit_next = st.next_slide.take();
     }
 
     alog("FrameViewer exiting cleanly");
     set_launcher_overlay_visible(true);
     if surface.is_some() {
         if let Some(g) = gfx.gl.as_ref() {
-            if let Some(s) = exit_outgoing.take() {
+            if let Some(s) = st.outgoing.take() {
                 s.destroy(g);
             }
-            if let Some(s) = exit_prev.take() {
+            if let Some(s) = st.prev_slide.take() {
                 s.destroy(g);
             }
-            if let Some(s) = exit_curr.take() {
+            if let Some(s) = st.current.take() {
                 s.destroy(g);
             }
-            if let Some(s) = exit_next.take() {
+            if let Some(s) = st.next_slide.take() {
                 s.destroy(g);
             }
         }

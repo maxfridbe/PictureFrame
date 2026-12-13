@@ -95,13 +95,12 @@ impl FrameState {
                 PointerPhase::Up => {
                     let was_widget_drag = self.widget_state.is_holding_or_dragging();
                     self.widget_state.on_touch_up();
-                    if !was_widget_drag {
-                        if let Some(gev) = self.hold.on_up(x, y, screen_width.max(1) as f32) {
-                            return Some(gev);
-                        }
+                    let gesture = if !was_widget_drag {
+                        self.hold.on_up(x, y, screen_width.max(1) as f32)
                     } else {
                         self.hold.cancel();
-                    }
+                        None
+                    };
                     if self.cfg.display_mode == crate::config::DisplayMode::Widgets {
                         self.raw_input.events.push(egui::Event::PointerMoved(pos));
                         self.raw_input.events.push(egui::Event::PointerButton {
@@ -111,6 +110,7 @@ impl FrameState {
                             modifiers: egui::Modifiers::NONE,
                         });
                     }
+                    return gesture;
                 }
                 PointerPhase::Cancel => {
                     self.widget_state.on_touch_up();
