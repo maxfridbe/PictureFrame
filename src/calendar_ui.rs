@@ -876,7 +876,9 @@ pub fn draw_calendar_fullscreen(
                                                 Vec2::new(cell_w - 20.0, cell_h - 16.0),
                                                 Sense::click(),
                                             );
-                                            ui.allocate_ui_at_rect(cell_rect, |ui| {
+                                            ui.allocate_new_ui(
+                                                egui::UiBuilder::new().max_rect(cell_rect),
+                                                |ui| {
                                                 ui.vertical(|ui| {
                                                     // Day number (today gets the blue pill).
                                                     ui.horizontal(|ui| {
@@ -1027,7 +1029,9 @@ pub fn draw_calendar_fullscreen(
                                                 Vec2::new(cell_w - 24.0, cell_h - 20.0),
                                                 Sense::click(),
                                             );
-                                            ui.allocate_ui_at_rect(cell_rect, |ui| {
+                                            ui.allocate_new_ui(
+                                                egui::UiBuilder::new().max_rect(cell_rect),
+                                                |ui| {
                                                 ui.vertical_centered(|ui| {
                                                     ui.add_space(8.0);
                                                     // Month name (current month gets the blue pill).

@@ -75,6 +75,7 @@ pub fn month_start(date: NaiveDate) -> NaiveDate {
 }
 
 /// The Monday-based start of the week containing `date`.
+#[allow(dead_code)] // used by unit tests; kept as a documented helper
 pub fn week_start_mon(date: NaiveDate) -> NaiveDate {
     date - chrono::Duration::days(weekday_mon0(date) as i64)
 }
