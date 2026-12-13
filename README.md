@@ -3,6 +3,9 @@
 A pure-Rust fullscreen digital picture frame for **Android (`NativeActivity`)**, **Linux Desktop**, and **Web (WebGL2 / WASM)** built with `OpenGL ES 2.0 / WebGL2`, `egui`, and `rqs_lib`.
 
 <p align="center">
+  <a href="https://maxfridbe.github.io/PictureFrame/">
+    <img src="https://img.shields.io/badge/TRY%20IT%20NOW-Live%20Web%20Demo-2ea44f?style=for-the-badge&logo=webassembly&logoColor=white" alt="Try It Now — Live Web Demo" />
+  </a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/maxfridbe/PictureFrame">
     <img src="https://img.shields.io/badge/Install%20with-Obtainium-563d7c?style=for-the-badge&logo=android&logoColor=white" alt="Install with Obtainium" />
   </a>
