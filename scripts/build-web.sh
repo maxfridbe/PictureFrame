@@ -14,6 +14,10 @@ wasm-bindgen --target web --out-dir dist --no-typescript \
   target/wasm32-unknown-unknown/release/frame_viewer.wasm
 
 cp index.html dist/index.html
+if [ -d assets/web_samples ]; then
+  mkdir -p dist/samples
+  cp assets/web_samples/*.jpg dist/samples/
+fi
 echo "{\"version\": \"$VERSION\"}" > dist/version.json
 
 echo "web bundle written to dist/ (version $VERSION)"

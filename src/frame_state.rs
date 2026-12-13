@@ -184,3 +184,83 @@ impl FrameState {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swipe_anim_easing_and_completion() {
+        let mut anim = SwipeAnim {
+            start_px: 0.0,
+            target_px: -1000.0,
+            elapsed: 0.0,
+            duration: 0.24,
+            commit: SwipeCommit::Next,
+        };
+        assert!(!anim.is_done());
+        assert!((anim.current_offset() - 0.0).abs() < 0.01);
+
+        anim.elapsed = 0.12;
+        let mid = anim.current_offset();
+        // Cubic ease-out at t=0.5 is 1 - 0.125 = 0.875.
+        assert!((mid - (-875.0)).abs() < 1.0, "unexpected midpoint {mid}");
+        assert!(!anim.is_done());
+
+        anim.elapsed = 0.24;
+        assert!(anim.is_done());
+        assert!((anim.current_offset() - (-1000.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn android_main_does_not_take_slides_inside_frame_loop() {
+        // Regression guard: taking `st.current` inside `while !st.should_quit`
+        // wipes the active slide every frame and causes severe flickering.
+        let src = include_str!("lib.rs");
+        let loop_start = src
+            .find("while !st.should_quit")
+            .expect("android_main loop not found");
+        let exit_log = src
+            .find("FrameViewer exiting cleanly")
+            .expect("android_main exit marker not found");
+        let loop_body = &src[loop_start..exit_log];
+        for forbidden in [
+            "st.current.take()",
+            "st.outgoing.take()",
+            "st.prev_slide.take()",
+            "st.next_slide.take()",
+        ] {
+            assert!(
+                !loop_body.contains(forbidden),
+                "android_main frame loop must not call `{forbidden}` every frame"
+            );
+        }
+    }
+
+    #[test]
+    fn web_demo_sample_photos_exist_and_are_valid_jpegs() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let samples_dir = manifest_dir.join("assets").join("web_samples");
+        let build_script = std::fs::read_to_string(manifest_dir.join("scripts/build-web.sh"))
+            .expect("scripts/build-web.sh must exist");
+        assert!(
+            build_script.contains("dist/samples"),
+            "scripts/build-web.sh must bundle assets/web_samples into dist/samples"
+        );
+        for name in [
+            "alpine_valley.jpg",
+            "river_canyon.jpg",
+            "snowy_peaks.jpg",
+            "waterfall_forest.jpg",
+        ] {
+            let path = samples_dir.join(name);
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("missing web sample {}: {e}", path.display()));
+            assert!(
+                bytes.len() > 10_000 && bytes.starts_with(&[0xFF, 0xD8]),
+                "web sample {} must be a valid non-empty JPEG",
+                path.display()
+            );
+        }
+    }
+}

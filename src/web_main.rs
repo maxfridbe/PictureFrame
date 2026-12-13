@@ -99,43 +99,103 @@ pub fn add_photo(name: &str, bytes: &[u8]) -> js_sys::Promise {
     })
 }
 
+/// Built-in demo sample photos bundled in `dist/samples/` and auto-loaded
+/// when the user has not yet added any photos to IndexedDB.
+const WEB_SAMPLE_PHOTOS: &[&str] = &[
+    "alpine_valley.jpg",
+    "river_canyon.jpg",
+    "snowy_peaks.jpg",
+    "waterfall_forest.jpg",
+];
+
+/// Rescans the web photo queue and triggers an immediate current-slide reload.
+fn rescan_web_queue(app: &Rc<RefCell<WebApp>>) {
+    let (photo_dir, order, hidden) = {
+        let app = app.borrow();
+        (
+            app.st.cfg.photo_dir.clone(),
+            app.st.cfg.order,
+            app.st.cfg.hidden_photos.clone(),
+        )
+    };
+    match app.try_borrow_mut() {
+        Ok(mut app) => {
+            app.st.queue.rescan(&photo_dir, order, &hidden);
+            if app.st.current.is_none() {
+                app.st.need_curr_reload = true;
+            }
+            web_sys::console::error_1(
+                &format!("pf: seed: queue len {}", app.st.queue.len()).into(),
+            );
+        }
+        Err(_) => web_sys::console::error_1(&"pf: seed: app borrowed".into()),
+    }
+}
+
+/// Fetches a same-origin sample image as raw bytes.
+async fn fetch_sample_bytes(window: &Window, url: &str) -> Option<Vec<u8>> {
+    let resp_val = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
+        .await
+        .ok()?;
+    let resp: web_sys::Response = resp_val.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let buf_promise = resp.array_buffer().ok()?;
+    let buf = wasm_bindgen_futures::JsFuture::from(buf_promise).await.ok()?;
+    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Loads every IndexedDB record into the web store and rescans the queue.
-/// Spawned from `start()` so photos survive a page reload.
+/// If IndexedDB is empty, automatically loads bundled demo sample photos from
+/// `./samples/` (in-memory only so user uploads take over cleanly).
 fn spawn_seed_task(app: &Rc<RefCell<WebApp>>) {
     let app = Rc::clone(app);
     spawn_local(async move {
+        let mut count = 0usize;
         match crate::web_photos::load_all().await {
             Ok(records) => {
-                let count = records.len();
+                count = records.len();
                 web_sys::console::error_1(&format!("pf: seed: {count} records from IndexedDB").into());
                 for (name, bytes) in records {
                     crate::photos::web_store_insert(&name, bytes);
                 }
-                // Rescan the queue against the (now populated) web store.
-                let (photo_dir, order, hidden) = {
-                    let app = app.borrow();
-                    (
-                        app.st.cfg.photo_dir.clone(),
-                        app.st.cfg.order,
-                        app.st.cfg.hidden_photos.clone(),
-                    )
-                };
-                match app.try_borrow_mut() {
-                    Ok(mut app) => {
-                        app.st
-                            .queue
-                            .rescan(&photo_dir, order, &hidden);
-                        app.st.need_curr_reload = true;
-                        web_sys::console::error_1(
-                            &format!("pf: seed: queue len {}", app.st.queue.len()).into(),
-                        );
-                    }
-                    Err(_) => web_sys::console::error_1(&"pf: seed: app borrowed".into()),
+                if count > 0 {
+                    rescan_web_queue(&app);
+                    crate::alog(&format!("Seeded {count} photos from IndexedDB"));
+                    return;
                 }
-                crate::alog(&format!("Seeded {count} photos from IndexedDB"));
             }
             Err(e) => web_sys::console::error_1(&format!("pf: seed: load failed: {e:?}").into()),
         }
+
+        // No user photos in IndexedDB yet: auto-load bundled demo samples so
+        // the live web demo immediately shows a real slideshow.
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let mut loaded_samples = 0usize;
+        for &name in WEB_SAMPLE_PHOTOS {
+            let url = format!("./samples/{name}");
+            if let Some(bytes) = fetch_sample_bytes(&window, &url).await {
+                crate::photos::web_store_insert(name, bytes);
+                loaded_samples += 1;
+                // Show the first sample immediately without waiting for all 4.
+                if loaded_samples == 1 {
+                    rescan_web_queue(&app);
+                }
+            }
+        }
+        if loaded_samples > 1 {
+            rescan_web_queue(&app);
+        }
+        crate::alog(&format!(
+            "Seeded {count} user photo(s) + {loaded_samples} demo sample(s)"
+        ));
     });
 }
 

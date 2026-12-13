@@ -53,6 +53,9 @@ jobs:
             cargo install wasm-bindgen-cli --version 0.2.130 --locked
           fi
 
+      - name: Run unit & regression tests
+        run: cargo test --lib
+
       - name: Build web bundle (dist/)
         env:
           PF_VERSION: ${{ steps.ver.outputs.version }}
