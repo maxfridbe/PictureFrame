@@ -1648,6 +1648,44 @@ pub fn draw_calendar_fullscreen(
     changed
 }
 
+/// Approximate per-character advance (fraction of font size) used to wrap
+/// event text without font metrics.
+const WRAP_ADVANCE_EM: f32 = 0.58;
+
+/// Greedy word wrap: returns `text` with newlines inserted so that no line
+/// exceeds `max_width` pixels at `font_size` pixels. Words longer than the
+/// line are hard-split. Pure function; unit-tested below.
+fn wrap_to_width(text: &str, max_width: f32, font_size: f32) -> String {
+    let advance = font_size.max(1.0) * WRAP_ADVANCE_EM;
+    let per_line = (max_width / advance).floor().max(1.0) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let mut rest: Vec<char> = word.chars().collect();
+        while rest.len() > per_line {
+            if !cur.is_empty() {
+                lines.push(cur.iter().collect());
+                cur.clear();
+            }
+            cur.extend_from_slice(&rest[..per_line]);
+            rest = rest[per_line..].to_vec();
+        }
+        if cur.is_empty() {
+            cur = rest;
+        } else if cur.len() + 1 + rest.len() <= per_line {
+            cur.push(' ');
+            cur.extend(rest);
+        } else {
+            lines.push(cur.iter().collect());
+            cur = rest;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur.iter().collect());
+    }
+    lines.join("\n")
+}
+
 /// Renders one pastel Skylight-style event pill with a bold left accent stripe.
 /// Returns `true` if tapped.
 fn draw_event_pill(
@@ -1673,12 +1711,16 @@ fn draw_event_pill(
             bottom: 9.0,
         })
         .show(ui, |ui| {
-            ui.set_min_width((width - 24.0).max(120.0));
-            ui.set_max_width((width - 24.0).max(120.0));
+            let inner_w = (width - 24.0).max(120.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
+                    // Wrap so a long title can never widen the pill beyond
+                    // the card and push neighbouring days off screen.
+                    let title_w = if highlighted { inner_w - 60.0 } else { inner_w - 8.0 };
                     ui.label(
-                        RichText::new(&ev.title)
+                        RichText::new(wrap_to_width(&ev.title, title_w, 16.0))
                             .size(16.0)
                             .strong()
                             .color(Color32::from_rgb(17, 24, 39)),
@@ -1706,7 +1748,7 @@ fn draw_event_pill(
                     format!("{}  •  {}", ev.when, ev.subtitle)
                 };
                 ui.label(
-                    RichText::new(sub)
+                    RichText::new(wrap_to_width(&sub, inner_w - 8.0, 12.5))
                         .size(12.5)
                         .color(Color32::from_rgb(75, 85, 99)),
                 );
@@ -1911,4 +1953,44 @@ fn draw_touch_keyboard(ui: &mut egui::Ui, target: &mut String, shift: &mut bool)
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_to_width;
+
+    #[test]
+    fn short_text_untouched() {
+        assert_eq!(wrap_to_width("Dentist", 260.0, 16.0), "Dentist");
+    }
+
+    #[test]
+    fn wraps_words_to_fit_width() {
+        let wrapped = wrap_to_width(
+            "Very long event title that keeps going and going",
+            100.0,
+            16.0,
+        );
+        for line in wrapped.lines() {
+            // per_line = floor(100 / (16 * 0.58)) = floor(10.77) = 10 chars
+            assert!(line.chars().count() <= 10, "line too long: {line:?}");
+        }
+        // Content is preserved (spaces between words replaced by newlines).
+        let joined: String = wrapped.lines().map(|l| l.to_owned()).collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, "Very long event title that keeps going and going");
+    }
+
+    #[test]
+    fn hard_splits_overlong_word() {
+        let wrapped = wrap_to_width("Supercalifragilistic", 60.0, 16.0);
+        for line in wrapped.lines() {
+            assert!(line.chars().count() <= 6, "line too long: {line:?}");
+        }
+        assert_eq!(wrapped.replace('\n', ""), "Supercalifragilistic");
+    }
+
+    #[test]
+    fn newline_not_in_middle_of_short_text() {
+        assert!(!wrap_to_width("Team sync", 400.0, 12.5).contains('\n'));
+    }
 }
