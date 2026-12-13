@@ -559,6 +559,10 @@ pub fn draw_calendar_fullscreen(
                         });
                     });
 
+                    // Explicit breathing room between header rows 1 and 2 so
+                    // the gap is intentional, not incidental layout spacing.
+                    ui.add_space(8.0);
+
                     // --- Header row 2: view switcher + period navigation ---
                     ui.horizontal(|ui| {
                         // View switcher: Day / Week / Month / Year pills
