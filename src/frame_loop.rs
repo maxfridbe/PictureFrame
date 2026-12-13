@@ -358,6 +358,68 @@ impl FrameState {
                 WidgetAction::WidgetMoved => {
                     self.cfg.save(config_dir);
                 }
+                WidgetAction::DisableWidget(ref key) => {
+                    let disabled = match key.as_str() {
+                        "clock" => {
+                            self.cfg.widgets.clock = false;
+                            true
+                        }
+                        "weather" => {
+                            self.cfg.widgets.weather_widget = false;
+                            true
+                        }
+                        "lens" => {
+                            self.cfg.widgets.photo_card = false;
+                            true
+                        }
+                        "radio" => {
+                            self.cfg.widgets.radio_widget = false;
+                            true
+                        }
+                        "timer" => {
+                            self.cfg.widgets.timer_widget = false;
+                            true
+                        }
+                        "goes_east" => {
+                            self.cfg.widgets.goes_east = false;
+                            true
+                        }
+                        "himawari8" => {
+                            self.cfg.widgets.himawari8 = false;
+                            true
+                        }
+                        "calculator" => {
+                            self.cfg.widgets.calculator = false;
+                            true
+                        }
+                        "tv_remote" => {
+                            self.cfg.widgets.tv_remote = false;
+                            true
+                        }
+                        "system" => {
+                            self.cfg.widgets.system_widget = false;
+                            true
+                        }
+                        "moon" => {
+                            self.cfg.widgets.moon_widget = false;
+                            true
+                        }
+                        "upcoming" => {
+                            self.cfg.widgets.upcoming = false;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if disabled {
+                        self.cfg.widget_positions.remove(key);
+                        self.draft_cfg = self.cfg.clone();
+                        self.cfg.save(config_dir);
+                        self.hud_toast = Some((
+                            "Widget disabled (re-enable in Settings)".to_owned(),
+                            Instant::now(),
+                        ));
+                    }
+                }
                 WidgetAction::DenyPair => {
                     self.web_server.clear_pending_pair();
                 }

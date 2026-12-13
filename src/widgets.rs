@@ -213,6 +213,7 @@ pub enum WidgetAction {
     RadioVolUp,
     RadioVolDown,
     WidgetMoved,
+    DisableWidget(String),
     DenyPair,
     AcceptQuickShare(String),
     RejectQuickShare(String),
@@ -441,6 +442,12 @@ pub struct WidgetState {
     drag_grab_offset: Vec2,
     drag_current_pos: Option<Pos2>,
     drag_just_finished: bool,
+    /// Bottom-center trash drop zone shown while actively dragging a widget.
+    trash_zone_rect: Option<Rect>,
+    /// True while the dragged widget pointer is hovering over the trash zone.
+    drag_over_trash: bool,
+    /// Widget key dropped onto the trash zone, awaiting `WidgetAction::DisableWidget`.
+    pending_disable_key: Option<String>,
     /// Whether the lower-right web portal QR code is expanded.
     qr_expanded: bool,
     /// Cached QR module matrix `(width, bits)` for the last encoded URL.
@@ -480,6 +487,9 @@ impl WidgetState {
             drag_grab_offset: Vec2::ZERO,
             drag_current_pos: None,
             drag_just_finished: false,
+            trash_zone_rect: None,
+            drag_over_trash: false,
+            pending_disable_key: None,
             qr_expanded: false,
             qr_cache: None,
             forecast_until: None,
@@ -593,12 +603,18 @@ impl WidgetState {
 
     /// Finishes any active widget drag (hiding the outline) and clears hold state.
     pub fn on_touch_up(&mut self) {
-        if self.drag_active_key.take().is_some() {
-            self.drag_just_finished = true;
+        if let Some(key) = self.drag_active_key.take() {
+            if self.drag_over_trash {
+                self.pending_disable_key = Some(key);
+            } else {
+                self.drag_just_finished = true;
+            }
         }
         self.drag_hold_key = None;
         self.drag_hold_start = None;
         self.drag_current_pos = None;
+        self.drag_over_trash = false;
+        self.trash_zone_rect = None;
     }
 
     /// Polls whether a 3-second widget hold has matured into active drag mode.
@@ -704,7 +720,9 @@ impl WidgetState {
         self.poll_if_due();
         self.poll_drag_hold();
 
-        let mut action = if self.drag_just_finished {
+        let mut action = if let Some(key) = self.pending_disable_key.take() {
+            WidgetAction::DisableWidget(key)
+        } else if self.drag_just_finished {
             self.drag_just_finished = false;
             WidgetAction::WidgetMoved
         } else {
@@ -743,6 +761,7 @@ impl WidgetState {
 
         // Register movable clock hitbox in Photo+Time mode too (so user can 3s-hold drag the clock).
         if display_mode == DisplayMode::PhotoAndTime {
+            self.drag_rects.clear();
             let clk_pos = widget_positions
                 .get("clock")
                 .map(|p| Pos2::new(p[0], p[1]))
@@ -759,13 +778,16 @@ impl WidgetState {
                     Rounding::same(16.0),
                     Stroke::new(3.0_f32, Color32::from_rgb(96, 165, 250)),
                 );
+                self.draw_trash_drop_zone(ctx, screen);
             }
             return action;
         }
 
         if display_mode != DisplayMode::Widgets {
+            self.drag_rects.clear();
             return action;
         }
+        self.drag_rects.clear();
         self.satellites
             .sync(ctx, toggles.goes_east, toggles.himawari8);
         self.goes_inspector.sync(ctx);
@@ -2019,7 +2041,69 @@ impl WidgetState {
                 }
         }
 
+        // Show bottom-center trashcan drop zone while dragging any widget.
+        if self.drag_active_key.is_some() {
+            self.draw_trash_drop_zone(ctx, screen);
+        } else {
+            self.trash_zone_rect = None;
+            self.drag_over_trash = false;
+            // Auto-space overlapping visible widgets so they both fit cleanly.
+            if self.drag_rects.len() >= 2 {
+                let adjustments = resolve_widget_overlaps(&self.drag_rects, screen, 12.0);
+                for (key, pos) in adjustments {
+                    widget_positions.insert(key, pos);
+                }
+            }
+        }
+
         action
+    }
+
+    /// Draws the bottom-center trashcan drop zone during active widget drag
+    /// and tracks whether the pointer is currently hovering over it.
+    fn draw_trash_drop_zone(&mut self, ctx: &egui::Context, screen: Rect) {
+        let base_w = 248.0_f32.min((screen.width() - 40.0).max(160.0));
+        let base_h = 68.0_f32;
+        let center = Pos2::new(screen.center().x, (screen.max.y - 54.0).max(base_h));
+        let hit_rect = Rect::from_center_size(center, Vec2::new(base_w + 24.0, base_h + 24.0));
+        let hovering = self
+            .drag_current_pos
+            .is_some_and(|p| hit_rect.contains(p));
+        self.trash_zone_rect = Some(hit_rect);
+        self.drag_over_trash = hovering;
+
+        let draw_rect = if hovering {
+            Rect::from_center_size(center, Vec2::new(base_w + 20.0, base_h + 10.0))
+        } else {
+            Rect::from_center_size(center, Vec2::new(base_w, base_h))
+        };
+        let fill = if hovering {
+            Color32::from_rgba_unmultiplied(220, 38, 38, 240)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 18, 24, 215)
+        };
+        let stroke = if hovering {
+            Stroke::new(3.0_f32, Color32::WHITE)
+        } else {
+            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 220))
+        };
+        let label = if hovering {
+            format!("{}  Release to disable", icons::TRASH)
+        } else {
+            format!("{}  Drop here to disable", icons::TRASH)
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("widget_trash_drop_zone"),
+        ));
+        painter.rect(draw_rect, Rounding::same(20.0), fill, stroke);
+        painter.text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(if hovering { 19.0 } else { 17.0 }),
+            Color32::WHITE,
+        );
     }
 
     /// Renders the tiny expandable QR code for the LAN web portal in the lower-bottom-right corner.
@@ -2890,4 +2974,186 @@ fn read_system_metrics() -> SystemMetrics {
             }
     }
     m
+}
+
+/// Clamps a widget rectangle inside `screen` with an edge margin so it stays visible.
+fn clamp_rect_to_screen(r: Rect, screen: Rect, margin: f32) -> Rect {
+    let min_x = screen.min.x + margin;
+    let min_y = screen.min.y + margin;
+    let max_x = (screen.max.x - margin - r.width()).max(min_x);
+    let max_y = (screen.max.y - margin - r.height()).max(min_y);
+    let x = r.min.x.clamp(min_x, max_x);
+    let y = r.min.y.clamp(min_y, max_y);
+    Rect::from_min_size(Pos2::new(x, y), r.size())
+}
+
+/// Automatically spaces out overlapping widget rectangles so every pair has at
+/// least `gap` logical pixels between them while staying clamped inside `screen`.
+///
+/// Returns only the widget keys whose top-left position changed by more than `1.0` px.
+fn resolve_widget_overlaps(
+    rects: &HashMap<String, Rect>,
+    screen: Rect,
+    gap: f32,
+) -> HashMap<String, [f32; 2]> {
+    if rects.len() < 2 || screen.width() <= 0.0 || screen.height() <= 0.0 {
+        return HashMap::new();
+    }
+    let margin = 8.0_f32;
+    let mut items: Vec<(String, Rect, Pos2)> = rects
+        .iter()
+        .map(|(k, &r)| (k.clone(), r, r.min))
+        .collect();
+    // Deterministic order: top-to-bottom, left-to-right, then key name.
+    items.sort_by(|a, b| {
+        a.1.min
+            .y
+            .total_cmp(&b.1.min.y)
+            .then_with(|| a.1.min.x.total_cmp(&b.1.min.x))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    for _ in 0..8 {
+        let mut moved_any = false;
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let a = items[i].1;
+                let b = items[j].1;
+                let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x) + gap;
+                let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y) + gap;
+                if ox <= 0.5 || oy <= 0.5 {
+                    continue;
+                }
+                moved_any = true;
+                if oy <= ox {
+                    // Push vertically: move lower widget down first; if clamped by bottom
+                    // edge, push upper widget up by the remaining overlap.
+                    let dir = if b.center().y >= a.center().y { 1.0 } else { -1.0 };
+                    let b_try = clamp_rect_to_screen(
+                        b.translate(Vec2::new(0.0, dir * oy)),
+                        screen,
+                        margin,
+                    );
+                    let moved_b = (b_try.min.y - b.min.y).abs();
+                    let rem = (oy - moved_b).max(0.0);
+                    let a_try = if rem > 0.5 {
+                        clamp_rect_to_screen(
+                            a.translate(Vec2::new(0.0, -dir * rem)),
+                            screen,
+                            margin,
+                        )
+                    } else {
+                        a
+                    };
+                    items[i].1 = a_try;
+                    items[j].1 = b_try;
+                } else {
+                    // Push horizontally: move right widget right first; if clamped by right
+                    // edge, push left widget left by the remaining overlap.
+                    let dir = if b.center().x >= a.center().x { 1.0 } else { -1.0 };
+                    let b_try = clamp_rect_to_screen(
+                        b.translate(Vec2::new(dir * ox, 0.0)),
+                        screen,
+                        margin,
+                    );
+                    let moved_b = (b_try.min.x - b.min.x).abs();
+                    let rem = (ox - moved_b).max(0.0);
+                    let a_try = if rem > 0.5 {
+                        clamp_rect_to_screen(
+                            a.translate(Vec2::new(-dir * rem, 0.0)),
+                            screen,
+                            margin,
+                        )
+                    } else {
+                        a
+                    };
+                    items[i].1 = a_try;
+                    items[j].1 = b_try;
+                }
+            }
+        }
+        if !moved_any {
+            break;
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (key, rect, orig_min) in items {
+        if (rect.min.x - orig_min.x).abs() > 1.0 || (rect.min.y - orig_min.y).abs() > 1.0 {
+            out.insert(key, [rect.min.x, rect.min.y]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_widget_overlaps_separates_overlapping_pair_with_gap() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut rects = HashMap::new();
+        rects.insert(
+            "weather".to_owned(),
+            Rect::from_min_size(Pos2::new(40.0, 200.0), Vec2::new(480.0, 150.0)),
+        );
+        rects.insert(
+            "lens".to_owned(),
+            Rect::from_min_size(Pos2::new(40.0, 310.0), Vec2::new(480.0, 120.0)),
+        );
+        let moved = resolve_widget_overlaps(&rects, screen, 12.0);
+        assert!(moved.contains_key("lens"), "lower widget should shift down");
+        let new_lens_y = moved["lens"][1];
+        assert!(
+            new_lens_y >= 200.0 + 150.0 + 11.5,
+            "expected >= 362.0, got {new_lens_y}"
+        );
+    }
+
+    #[test]
+    fn resolve_widget_overlaps_leaves_non_overlapping_widgets_untouched() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut rects = HashMap::new();
+        rects.insert(
+            "weather".to_owned(),
+            Rect::from_min_size(Pos2::new(40.0, 200.0), Vec2::new(480.0, 140.0)),
+        );
+        rects.insert(
+            "radio".to_owned(),
+            Rect::from_min_size(Pos2::new(1400.0, 40.0), Vec2::new(420.0, 140.0)),
+        );
+        let moved = resolve_widget_overlaps(&rects, screen, 12.0);
+        assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn resolve_widget_overlaps_clamps_both_widgets_inside_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut rects = HashMap::new();
+        rects.insert(
+            "weather".to_owned(),
+            Rect::from_min_size(Pos2::new(40.0, 520.0), Vec2::new(400.0, 140.0)),
+        );
+        rects.insert(
+            "lens".to_owned(),
+            Rect::from_min_size(Pos2::new(40.0, 570.0), Vec2::new(400.0, 140.0)),
+        );
+        let moved = resolve_widget_overlaps(&rects, screen, 12.0);
+        let wy = moved.get("weather").map(|p| p[1]).unwrap_or(520.0);
+        let ly = moved.get("lens").map(|p| p[1]).unwrap_or(570.0);
+        assert!(wy >= 8.0 && ly + 140.0 <= 720.0 - 7.5);
+        assert!(ly >= wy + 140.0 + 11.5, "wy={wy}, ly={ly}");
+    }
+
+    #[test]
+    fn drag_drop_over_trash_sets_pending_disable_key() {
+        let mut ws = WidgetState::new("/tmp");
+        ws.drag_active_key = Some("moon".to_owned());
+        ws.drag_over_trash = true;
+        ws.on_touch_up();
+        assert_eq!(ws.pending_disable_key.as_deref(), Some("moon"));
+        assert!(!ws.drag_just_finished);
+        assert!(!ws.drag_over_trash);
+    }
 }
