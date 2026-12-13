@@ -663,7 +663,7 @@ pub fn draw_calendar_fullscreen(
                         }
 
                         let avail = ui.available_size();
-                        let card_w = (avail.x * 0.62).clamp(420.0, avail.x);
+                        let card_w = avail.x;
                         let card_h = avail.y;
                         let inner_w = card_w - 32.0;
 
