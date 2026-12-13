@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveTime, Timelike};
 use egui::{
-    Align, Align2, Color32, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
-    Stroke, Vec2,
+    Align, Align2, Color32, Frame, Layout, Margin, PointerButton, Pos2, Rect, RichText, Rounding,
+    ScrollArea, Sense, Stroke, Vec2,
 };
 
 use crate::calendar_dates::{self as cal_dates, CalView};
@@ -42,9 +42,39 @@ struct EventEditor {
     shift: bool,
 }
 
+/// Phase of the horizontal swipe/drag gesture (see `update_swipe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DragPhase {
+    #[default]
+    Idle,
+    /// Button is down but has not travelled far enough to be a swipe yet.
+    Pending,
+    /// The swipe is engaged; content follows the finger.
+    Dragging,
+}
+
+/// Horizontal swipe/drag gesture state.
+#[derive(Debug, Clone, Copy, Default)]
+struct SwipeDrag {
+    phase: DragPhase,
+    /// Where the primary press started (screen coordinates).
+    origin: Pos2,
+    /// Current horizontal offset; content follows this during a drag.
+    offset: f32,
+}
+
+/// Horizontal distance (px) a drag must travel before it engages as a swipe.
+const SWIPE_ENGAGE_PX: f32 = 12.0;
+/// Clamp for how far the content may follow the finger.
+const SWIPE_MAX_OFFSET_PX: f32 = 260.0;
+/// Top of the swipeable body region (below the header bar).
+const SWIPE_BODY_TOP_PX: f32 = 90.0;
+
 /// Persistent state for the fullscreen Skylight-style calendar view.
 #[derive(Debug, Default)]
 pub struct CalendarModalState {
+    /// Horizontal swipe/drag gesture state; drives content offset + navigation.
+    drag: SwipeDrag,
     /// Whether the fullscreen calendar is currently open.
     pub open: bool,
     /// Week offset relative to the current week (`0` = starting today, `+1` = next week, etc.).
@@ -299,6 +329,86 @@ pub fn event_closeness(
     (closeness, badge)
 }
 
+/// Moves the current view one period in `dir` (-1 = previous, +1 = next),
+/// keeping the visible date stable across the shift.
+fn step_view(state: &mut CalendarModalState, today: NaiveDate, dir: i32) {
+    let view = state.view;
+    if view == CalView::Week {
+        state.week_offset += dir as i64;
+        state.focus = None;
+    } else {
+        let d = state.focus.unwrap_or(today);
+        state.focus = Some(match view {
+            CalView::Day => d + ChronoDuration::days(dir as i64),
+            CalView::Month => cal_dates::shift_months(d, dir),
+            CalView::Year => cal_dates::shift_years(d, dir),
+            CalView::Week => d,
+        });
+    }
+}
+
+/// Advances the horizontal swipe/drag gesture from this frame's pointer state.
+///
+/// Returns `Some(Swipe::Prev)` / `Some(Swipe::Next)` on the frame the primary
+/// button is released after a committed drag, `None` otherwise (including a
+/// short drag, which springs back).
+fn update_swipe(ctx: &egui::Context, state: &mut CalendarModalState) -> Option<cal_dates::Swipe> {
+    // Swiping is off while the event editor is open.
+    if state.editor.is_some() {
+        state.drag = SwipeDrag::default();
+        return None;
+    }
+
+    let pressed = ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
+    let pos = ctx.input(|i| i.pointer.latest_pos());
+
+    match state.drag.phase {
+        DragPhase::Idle => {
+            if pressed {
+                if let Some(p) = pos {
+                    // Only the body region swipes; the header keeps its buttons.
+                    if p.y >= SWIPE_BODY_TOP_PX {
+                        state.drag.origin = p;
+                        state.drag.phase = DragPhase::Pending;
+                    }
+                }
+            }
+        }
+        DragPhase::Pending => {
+            if !pressed {
+                state.drag.phase = DragPhase::Idle;
+            } else if let Some(p) = pos {
+                let dx = p.x - state.drag.origin.x;
+                let dy = p.y - state.drag.origin.y;
+                // Horizontal-dominant drags engage as a swipe; mostly-vertical
+                // drags stay with the list/scroll area and never navigate.
+                if dx.abs() > SWIPE_ENGAGE_PX && dx.abs() > dy.abs() {
+                    state.drag.phase = DragPhase::Dragging;
+                    state.drag.offset = dx.clamp(-SWIPE_MAX_OFFSET_PX, SWIPE_MAX_OFFSET_PX);
+                }
+            }
+        }
+        DragPhase::Dragging => {
+            if !pressed {
+                let mut decision = None;
+                if let Some(p) = pos {
+                    let dx = p.x - state.drag.origin.x;
+                    let dy = p.y - state.drag.origin.y;
+                    decision = Some(cal_dates::swipe_decision(dx, dy));
+                }
+                // Spring back: content returns to rest on release.
+                state.drag.phase = DragPhase::Idle;
+                state.drag.offset = 0.0;
+                return decision;
+            } else if let Some(p) = pos {
+                let dx = p.x - state.drag.origin.x;
+                state.drag.offset = dx.clamp(-SWIPE_MAX_OFFSET_PX, SWIPE_MAX_OFFSET_PX);
+            }
+        }
+    }
+    None
+}
+
 /// Renders the fullscreen Skylight-style 4x2 week calendar view and inline event editor.
 ///
 /// Returns `true` if the user added, edited, or deleted an event (caller should persist
@@ -316,6 +426,16 @@ pub fn draw_calendar_fullscreen(
     let mut changed = false;
     let screen = ctx.screen_rect();
     let today = now_local.date_naive();
+
+    // Horizontal swipe/drag gesture: on release, move prev/next period.
+    if let Some(decision) = update_swipe(ctx, state) {
+        match decision {
+            cal_dates::Swipe::Prev => step_view(state, today, -1),
+            cal_dates::Swipe::Next => step_view(state, today, 1),
+            cal_dates::Swipe::None => {}
+        }
+    }
+
     let view = state.view;
     let week_start = today + ChronoDuration::days(state.week_offset * 7);
     let week_end = week_start + ChronoDuration::days(6);
@@ -476,24 +596,7 @@ pub fn draw_calendar_fullscreen(
                                                 )
                                                 .clicked()
                                             {
-                                                if view == CalView::Week {
-                                                    state.week_offset -= 1;
-                                                    state.focus = None;
-                                                } else {
-                                                    let d = state.focus.unwrap_or(week_start);
-                                                    state.focus = Some(match view {
-                                                        CalView::Day => {
-                                                            d + ChronoDuration::days(-1)
-                                                        }
-                                                        CalView::Month => {
-                                                            cal_dates::shift_months(d, -1)
-                                                        }
-                                                        CalView::Year => {
-                                                            cal_dates::shift_years(d, -1)
-                                                        }
-                                                        CalView::Week => d,
-                                                    });
-                                                }
+                                                step_view(state, today, -1);
                                             }
                                             ui.label(
                                                 RichText::new(&range_lbl)
@@ -513,24 +616,7 @@ pub fn draw_calendar_fullscreen(
                                                 )
                                                 .clicked()
                                             {
-                                                if view == CalView::Week {
-                                                    state.week_offset += 1;
-                                                    state.focus = None;
-                                                } else {
-                                                    let d = state.focus.unwrap_or(week_start);
-                                                    state.focus = Some(match view {
-                                                        CalView::Day => {
-                                                            d + ChronoDuration::days(1)
-                                                        }
-                                                        CalView::Month => {
-                                                            cal_dates::shift_months(d, 1)
-                                                        }
-                                                        CalView::Year => {
-                                                            cal_dates::shift_years(d, 1)
-                                                        }
-                                                        CalView::Week => d,
-                                                    });
-                                                }
+                                                step_view(state, today, 1);
                                             }
                                         },
                                     );
@@ -539,6 +625,12 @@ pub fn draw_calendar_fullscreen(
                     });
 
                     ui.add_space(16.0);
+
+                    // Body region; follows the finger horizontally during a swipe drag.
+                    let mut body_rect = ui.available_rect_before_wrap();
+                    body_rect = body_rect.translate(Vec2::new(state.drag.offset, 0.0));
+                    let body_builder = egui::UiBuilder::new().max_rect(body_rect);
+                    ui.allocate_new_ui(body_builder, |ui| {
 
                     if view == CalView::Day {
                         // --- Day view: list of the focused day's events ---
@@ -1296,6 +1388,7 @@ pub fn draw_calendar_fullscreen(
                     }
 
                     }
+                    }); // end finger-following body wrapper
                 });
         });
 
