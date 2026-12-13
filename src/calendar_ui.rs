@@ -1471,27 +1471,30 @@ pub fn draw_calendar_fullscreen(
                     }
                     }); // end finger-following body wrapper
                 });
-        });
 
-    // Floating blue "+" FAB in bottom-right corner (when editor is closed)
-    if state.editor.is_none() {
-        egui::Area::new(egui::Id::new("w_calendar_fab"))
-            .fixed_pos(Pos2::new(screen.width() - 102.0, screen.height() - 102.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let fab = egui::Button::new(
+            // Floating blue "+" FAB in bottom-right corner (when editor is closed).
+            // Drawn inside the main fullscreen area on purpose: a separate
+            // Area can be reordered behind the background after interactions
+            // (egui moves interacted layers to the top), which made the FAB
+            // disappear after the first click.
+            if state.editor.is_none() {
+                let fab_center = Pos2::new(screen.width() - 68.0, screen.height() - 68.0);
+                let fab_rect = Rect::from_center_size(fab_center, Vec2::splat(68.0));
+                let fab_btn = egui::Button::new(
                     RichText::new("+")
                         .size(36.0)
                         .strong()
                         .color(Color32::WHITE),
                 )
                 .fill(Color32::from_rgb(59, 130, 246))
-                .rounding(Rounding::same(34.0))
-                .min_size(Vec2::splat(68.0));
-                if ui.add(fab).clicked() {
+                .rounding(Rounding::same(34.0));
+                if ui.put(fab_rect, fab_btn).clicked() {
+                    // Add on the day currently being looked at (Day/Month/Year
+                    // views carry a focus date; Week falls back to today).
+                    let add_date = state.focus.unwrap_or(today);
                     state.editor = Some(EventEditor {
                         index: None,
-                        when: today.format("%a, %b %d").to_string(),
+                        when: add_date.format("%a, %b %d").to_string(),
                         title: String::new(),
                         subtitle: String::new(),
                         badge: "calendar".to_owned(),
@@ -1499,8 +1502,8 @@ pub fn draw_calendar_fullscreen(
                         shift: false,
                     });
                 }
-            });
-    }
+            }
+        });
 
     // Inline Add/Edit Event dialog + Touch OSK
     if let Some(mut ed) = state.editor.take() {
