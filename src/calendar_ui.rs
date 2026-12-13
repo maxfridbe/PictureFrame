@@ -408,6 +408,17 @@ fn update_swipe(ctx: &egui::Context, state: &mut CalendarModalState) -> Option<c
                     let dy = p.y - state.drag.origin.y;
                     decision = Some(cal_dates::swipe_decision(dx, dy));
                 }
+                // A committed swipe replaces the content with the new period;
+                // flip the released offset so the new period slides in from the
+                // side it travels from (left-swipe -> in from the right,
+                // right-swipe -> in from the left). A short swipe keeps its
+                // offset and springs back.
+                if matches!(
+                    decision,
+                    Some(cal_dates::Swipe::Prev) | Some(cal_dates::Swipe::Next)
+                ) {
+                    state.drag.offset = -state.drag.offset;
+                }
                 // Settle: content animates from its released offset back to
                 // rest; animation continues while frames are requested.
                 state.drag.phase = DragPhase::Settling;
