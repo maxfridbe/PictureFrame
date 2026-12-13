@@ -13,7 +13,7 @@ inner=$(mktemp -p "$outdir" xshot-inner.XXXX.sh)
 cat > "$inner" <<EOS
 #!/bin/bash
 Xvfb :99 -screen 0 ${XSHOT_SCREEN:-1280x800}x24 >/dev/null 2>&1 &
-sleep 2; export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 PF_PHOTO_DIR=/pics HOME=/tmp/pfhome ${PF_OPEN_SETTINGS:+PF_OPEN_SETTINGS=$PF_OPEN_SETTINGS}
+sleep 2; export DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 PF_PHOTO_DIR=/pics HOME=/tmp/pfhome ${PF_OPEN_SETTINGS:+PF_OPEN_SETTINGS=$PF_OPEN_SETTINGS} ${PF_OPEN_CALENDAR:+PF_OPEN_CALENDAR=$PF_OPEN_CALENDAR}
 if [ "$mode" = native ]; then
   timeout $((secs+10)) /target >/dev/null 2>&1 &
 else
