@@ -617,51 +617,53 @@ pub fn draw_calendar_fullscreen(
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // Period navigation pill: < range >
+                            // The frame's content ui inherits this right-to-left
+                            // layout; a left-to-right child inside it would make
+                            // the frame's min_rect span the whole row (egui unions
+                            // the RTL seed at the right edge with the child packed
+                            // from the left). Adding the widgets directly in
+                            // right-to-left order (">", label, "<") keeps the pill
+                            // content-width while it reads "< range >".
                             Frame::none()
                                 .fill(Color32::WHITE)
                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
                                 .rounding(Rounding::same(21.0))
                                 .inner_margin(Margin::symmetric(10.0, 4.0))
                                 .show(ui, |ui| {
-                                    ui.with_layout(
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("  <  ")
-                                                            .size(18.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(55, 65, 81)),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                step_view(state, today, -1);
-                                            }
-                                            ui.label(
-                                                RichText::new(&range_lbl)
-                                                    .size(17.0)
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("  >  ")
+                                                    .size(18.0)
                                                     .strong()
-                                                    .color(Color32::from_rgb(31, 41, 55)),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("  >  ")
-                                                            .size(18.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(55, 65, 81)),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                step_view(state, today, 1);
-                                            }
-                                        },
+                                                    .color(Color32::from_rgb(55, 65, 81)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        step_view(state, today, 1);
+                                    }
+                                    ui.label(
+                                        RichText::new(&range_lbl)
+                                            .size(17.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(31, 41, 55)),
                                     );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("  <  ")
+                                                    .size(18.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(55, 65, 81)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        step_view(state, today, -1);
+                                    }
                                 });
                         });
                     });
