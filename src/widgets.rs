@@ -528,6 +528,7 @@ impl WidgetState {
 
     /// TEST HOOK: opens the fullscreen calendar in the given view (used by the
     /// xdotool screenshot/swipe checks); otherwise behaves like `open_view`.
+    #[allow(dead_code)] // only the native PF_OPEN_CALENDAR hook uses it
     pub fn open_calendar_view(&mut self, view: crate::calendar_dates::CalView) {
         self.calendar_modal.open_view_with(view);
     }
