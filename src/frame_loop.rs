@@ -163,13 +163,7 @@ impl FrameState {
 
         if need_ui {
             self.raw_input.time = Some(self.start_time.elapsed().as_secs_f64());
-            // Web-only: on canvases smaller than the 1280x720 design size the
-            // whole egui UI is scaled via pixels_per_point (see pointer.rs);
-            // native ppp is 1.0, so Android/Linux behaviour is unchanged.
-            #[cfg(target_arch = "wasm32")]
-            let ppp = crate::pointer::web_ui_scale(width, height);
-            #[cfg(not(target_arch = "wasm32"))]
-            let ppp = 1.0_f32;
+            let ppp = crate::pointer::effective_ui_scale(width, height, self.cfg.ui_scale);
             // One-time diagnostic (web): the layout sees width/height/ppp.
             #[cfg(target_arch = "wasm32")]
             if !DIAG_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -451,6 +445,11 @@ impl FrameState {
             UiAction::SetBrightness(val) => {
                 self.cfg.brightness = val;
                 set_screen_brightness_async(val);
+            }
+            UiAction::SetUiScale(val) => {
+                self.cfg.ui_scale =
+                    val.clamp(crate::config::MIN_UI_SCALE, crate::config::MAX_UI_SCALE);
+                self.cfg.save(config_dir);
             }
             UiAction::LookupZip(zip) => {
                 self.cfg.weather_zip = zip.clone();

@@ -39,6 +39,16 @@ pub const MIN_TRANSITION_SECS: f32 = 0.5;
 /// Maximum allowed transition duration in seconds.
 pub const MAX_TRANSITION_SECS: f32 = 5.0;
 
+/// Minimum allowed UI scale multiplier.
+pub const MIN_UI_SCALE: f32 = 0.5;
+
+/// Maximum allowed UI scale multiplier.
+pub const MAX_UI_SCALE: f32 = 3.0;
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 /// How an image is fitted to the display aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FitMode {
@@ -312,6 +322,9 @@ pub struct FrameConfig {
     /// Display backlight brightness (`25..=255`).
     #[serde(default = "default_brightness")]
     pub brightness: u8,
+    /// User interface scale multiplier (`0.5..=3.0`, default `1.0`).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     /// Local timezone UTC offset in hours (`-12..=+14`).
     #[serde(default = "default_tz_offset")]
     pub tz_offset_hours: i32,
@@ -381,6 +394,7 @@ impl Default for FrameConfig {
             weather_lon: default_lon(),
             weather_zip: default_zip(),
             brightness: default_brightness(),
+            ui_scale: default_ui_scale(),
             tz_offset_hours: default_tz_offset(),
             hidden_photos: Vec::new(),
             display_mode: DisplayMode::Widgets,
@@ -418,6 +432,7 @@ impl FrameConfig {
             .min(self.slide_secs * 0.8);
         self.tz_offset_hours = self.tz_offset_hours.clamp(-12, 14);
         self.brightness = self.brightness.clamp(25, 255);
+        self.ui_scale = self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
     }
 
     /// Returns the JSON config path inside the provided base directory.

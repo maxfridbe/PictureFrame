@@ -213,19 +213,39 @@ impl ApplicationHandler for App {
                         pending_pair.is_some(),
                         pending_quickshare.is_some(),
                     );
-                    if let Some(gev) = self.st.on_pointer(
-                        phase,
+                    let scale = crate::pointer::effective_ui_scale(
+                        self.gfx.width,
+                        self.gfx.height,
+                        self.st.cfg.ui_scale,
+                    );
+                    let (lx, ly) = crate::pointer::scale_pointer(
                         x as f32,
                         y as f32,
-                        modal_open,
                         self.gfx.width,
-                    ) {
+                        self.gfx.height,
+                        self.st.cfg.ui_scale,
+                    );
+                    let logical_w = (self.gfx.width as f32 / scale).round().max(1.0) as i32;
+                    if let Some(gev) = self.st.on_pointer(phase, lx, ly, modal_open, logical_w) {
                         self.pending_gesture = Some(gev);
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x, position.y));
+                let scale = crate::pointer::effective_ui_scale(
+                    self.gfx.width,
+                    self.gfx.height,
+                    self.st.cfg.ui_scale,
+                );
+                let (lx, ly) = crate::pointer::scale_pointer(
+                    position.x as f32,
+                    position.y as f32,
+                    self.gfx.width,
+                    self.gfx.height,
+                    self.st.cfg.ui_scale,
+                );
+                let logical_w = (self.gfx.width as f32 / scale).round().max(1.0) as i32;
                 if self.mouse_down {
                     let pending_pair = self.st.web_server.pending_pair();
                     let pending_quickshare = self.st.quickshare.pending();
@@ -233,19 +253,17 @@ impl ApplicationHandler for App {
                         pending_pair.is_some(),
                         pending_quickshare.is_some(),
                     );
-                    if let Some(gev) = self.st.on_pointer(
-                        PointerPhase::Move,
-                        position.x as f32,
-                        position.y as f32,
-                        modal_open,
-                        self.gfx.width,
-                    ) {
+                    if let Some(gev) =
+                        self.st
+                            .on_pointer(PointerPhase::Move, lx, ly, modal_open, logical_w)
+                    {
                         self.pending_gesture = Some(gev);
                     }
                 } else {
-                    self.st.raw_input.events.push(egui::Event::PointerMoved(
-                        egui::pos2(position.x as f32, position.y as f32),
-                    ));
+                    self.st
+                        .raw_input
+                        .events
+                        .push(egui::Event::PointerMoved(egui::pos2(lx, ly)));
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {

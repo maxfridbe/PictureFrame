@@ -446,8 +446,19 @@ pub fn android_main(app: AndroidApp) {
                 if let InputEvent::MotionEvent(me) = event {
                     let action = me.action();
                     let ptr = me.pointer_at_index(me.pointer_index());
-                    let x = ptr.x();
-                    let y = ptr.y();
+                    let scale = crate::pointer::effective_ui_scale(
+                        gfx.width,
+                        gfx.height,
+                        st.cfg.ui_scale,
+                    );
+                    let (x, y) = crate::pointer::scale_pointer(
+                        ptr.x(),
+                        ptr.y(),
+                        gfx.width,
+                        gfx.height,
+                        st.cfg.ui_scale,
+                    );
+                    let logical_w = (gfx.width as f32 / scale).round().max(1.0) as i32;
                     let pos = egui::pos2(x, y);
 
                     if st.overlay_mode == OverlayMode::Hidden && !modal_open {
@@ -459,7 +470,7 @@ pub fn android_main(app: AndroidApp) {
                             _ => None,
                         };
                         if let Some(phase) = phase {
-                            if let Some(g) = st.on_pointer(phase, x, y, modal_open, gfx.width) {
+                            if let Some(g) = st.on_pointer(phase, x, y, modal_open, logical_w) {
                                 pending_gesture = Some(g);
                             }
                         }

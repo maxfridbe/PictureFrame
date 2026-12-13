@@ -90,6 +90,8 @@ pub enum UiAction {
     SetDisplayMode(DisplayMode),
     /// Set backlight brightness (`25..=255`) live.
     SetBrightness(u8),
+    /// Set UI scale multiplier (`0.5..=3.0`) live.
+    SetUiScale(f32),
     /// Resolve a 5-digit US ZIP code for `api.weather.gov`.
     LookupZip(String),
     /// Flash and activate the selected boot screen + launcher theme.
@@ -977,6 +979,47 @@ fn draw_tab_display(
                 }
             }
         });
+    });
+
+    ui.add_space(10.0);
+
+    // Live Interface Scale slider + presets (helpful on 4K/HiDPI screens)
+    let mut scale_pct = (draft_cfg.ui_scale * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{}  Interface Scale  ({scale_pct}%)", icons::WIDGETS))
+                .size(16.0)
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(egui::Slider::new(&mut scale_pct, 50..=300).show_value(false))
+                .changed()
+            {
+                let val = (scale_pct as f32 / 100.0)
+                    .clamp(crate::config::MIN_UI_SCALE, crate::config::MAX_UI_SCALE);
+                draft_cfg.ui_scale = val;
+                action = Some(UiAction::SetUiScale(val));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (label, mult) in [
+            ("0.75x", 0.75_f32),
+            ("1.0x", 1.0),
+            ("1.25x", 1.25),
+            ("1.5x", 1.5),
+            ("2.0x", 2.0),
+            ("2.5x", 2.5),
+        ] {
+            let active = (draft_cfg.ui_scale - mult).abs() < 0.03;
+            pill_toggle(ui, label, active, || {
+                draft_cfg.ui_scale = mult;
+                action = Some(UiAction::SetUiScale(mult));
+            });
+        }
     });
     divider(ui);
 

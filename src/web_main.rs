@@ -600,7 +600,11 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
 
 /// Converts a DOM `PointerEvent` into logical egui design coordinates and returns
 /// `(x, y, logical_screen_width)`.
-fn pointer_coords(e: &web_sys::PointerEvent, canvas: &HtmlCanvasElement) -> Option<(f32, f32, i32)> {
+fn pointer_coords(
+    e: &web_sys::PointerEvent,
+    canvas: &HtmlCanvasElement,
+    user_scale: f32,
+) -> Option<(f32, f32, i32)> {
     let rect = canvas.get_bounding_client_rect();
     let css_w = rect.width().max(1.0) as f32;
     let css_h = rect.height().max(1.0) as f32;
@@ -608,8 +612,8 @@ fn pointer_coords(e: &web_sys::PointerEvent, canvas: &HtmlCanvasElement) -> Opti
     let ch = canvas.height() as i32;
     let px = (e.client_x() as f64 - rect.left()) as f32 / css_w * cw as f32;
     let py = (e.client_y() as f64 - rect.top()) as f32 / css_h * ch as f32;
-    let scale = crate::pointer::web_ui_scale(cw, ch);
-    let (x, y) = crate::pointer::web_scale_pointer(px, py, cw, ch);
+    let scale = crate::pointer::effective_ui_scale(cw, ch, user_scale);
+    let (x, y) = crate::pointer::scale_pointer(px, py, cw, ch, user_scale);
     let logical_w = (cw as f32 / scale).round().max(1.0) as i32;
     Some((x, y, logical_w))
 }
@@ -624,9 +628,6 @@ fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
             if e.pointer_type() == "mouse" && e.button() != 0 {
                 return;
             }
-            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
-                return;
-            };
             let _ = canvas_c.set_pointer_capture(e.pointer_id());
             APP.with(|app| {
                 let Some(app_rc) = app.borrow().clone() else {
@@ -638,6 +639,10 @@ fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
                 if app.active_pointer_id.is_some() {
                     return;
                 }
+                let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c, app.st.cfg.ui_scale)
+                else {
+                    return;
+                };
                 app.active_pointer_id = Some(e.pointer_id());
                 let pending_pair = app.st.web_server.pending_pair();
                 let pending_quickshare = app.st.quickshare.pending();
@@ -661,14 +666,15 @@ fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
     {
         let canvas_c = canvas.clone();
         let closure = Closure::wrap(Box::new(move |e: web_sys::PointerEvent| {
-            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
-                return;
-            };
             APP.with(|app| {
                 let Some(app_rc) = app.borrow().clone() else {
                     return;
                 };
                 let Ok(mut app) = app_rc.try_borrow_mut() else {
+                    return;
+                };
+                let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c, app.st.cfg.ui_scale)
+                else {
                     return;
                 };
                 if app.active_pointer_id == Some(e.pointer_id()) {
@@ -705,9 +711,6 @@ fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
     ] {
         let canvas_c = canvas.clone();
         let closure = Closure::wrap(Box::new(move |e: web_sys::PointerEvent| {
-            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
-                return;
-            };
             let _ = canvas_c.release_pointer_capture(e.pointer_id());
             APP.with(|app| {
                 let Some(app_rc) = app.borrow().clone() else {
@@ -719,6 +722,10 @@ fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
                 if app.active_pointer_id != Some(e.pointer_id()) {
                     return;
                 }
+                let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c, app.st.cfg.ui_scale)
+                else {
+                    return;
+                };
                 app.active_pointer_id = None;
                 let pending_pair = app.st.web_server.pending_pair();
                 let pending_quickshare = app.st.quickshare.pending();

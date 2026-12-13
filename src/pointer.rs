@@ -13,26 +13,35 @@
 
 use crate::ui::GestureEvent;
 
-/// Web-only UI scale factor. On wasm the layout is a fixed-pixel design built
-/// for 1280x720; on smaller canvases the whole egui UI is scaled down via
-/// `pixels_per_point` (`min(1, h/720, w/1280)`) and pointer coordinates must
-/// be divided by the same factor so hit-testing lines up. Always 1.0 on
-/// Android and Linux (their paths never call this).
-#[cfg(target_arch = "wasm32")]
-pub fn web_ui_scale(canvas_w: i32, canvas_h: i32) -> f32 {
-    if canvas_w <= 0 || canvas_h <= 0 {
-        return 1.0;
-    }
-    (canvas_h as f32 / 720.0)
-        .min(canvas_w as f32 / 1280.0)
-        .clamp(0.1, 1.0)
+/// Effective UI `pixels_per_point` scale factor for a physical viewport `(w, h)`.
+///
+/// - Below `1280x720`, scales down proportionally so widgets fit compact windows.
+/// - Between `1280x720` and `1920x1080`, uses a base scale of `1.0`.
+/// - Above `1920x1080` (e.g. 4K / HiDPI laptop displays), scales up proportionally
+///   to `min(w / 1920, h / 1080)` so the UI stays legible out of the box.
+/// - Multiplies by the user's `ui_scale` preference (`0.5..=3.0`, default `1.0`).
+pub fn effective_ui_scale(w: i32, h: i32, user_scale: f32) -> f32 {
+    let base = if w <= 0 || h <= 0 {
+        1.0
+    } else if w < 1280 || h < 720 {
+        (h as f32 / 720.0).min(w as f32 / 1280.0).clamp(0.4, 1.0)
+    } else if w > 1920 && h > 1080 {
+        (h as f32 / 1080.0).min(w as f32 / 1920.0).clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    let mult = if user_scale.is_finite() {
+        user_scale.clamp(crate::config::MIN_UI_SCALE, crate::config::MAX_UI_SCALE)
+    } else {
+        1.0
+    };
+    (base * mult).clamp(0.4, 4.0)
 }
 
-/// Web-only pointer coordinate scaling (see `web_ui_scale`). Native callers
-/// never scale; only the web event handlers call this.
-#[cfg(target_arch = "wasm32")]
-pub fn web_scale_pointer(x: f32, y: f32, canvas_w: i32, canvas_h: i32) -> (f32, f32) {
-    let scale = web_ui_scale(canvas_w, canvas_h);
+/// Converts physical viewport pointer coordinates `(x, y)` into logical egui
+/// points using [`effective_ui_scale`].
+pub fn scale_pointer(x: f32, y: f32, w: i32, h: i32, user_scale: f32) -> (f32, f32) {
+    let scale = effective_ui_scale(w, h, user_scale);
     (x / scale, y / scale)
 }
 
@@ -285,5 +294,16 @@ mod tests {
             st.raw_input.events.as_slice(),
             [egui::Event::MouseWheel { delta, .. }] if (delta.y + 48.0).abs() < 0.01
         ));
+    }
+
+    #[test]
+    fn effective_ui_scale_handles_4k_1080p_compact_and_user_multiplier() {
+        assert!((effective_ui_scale(1920, 1080, 1.0) - 1.0).abs() < 0.001);
+        assert!((effective_ui_scale(1280, 720, 1.0) - 1.0).abs() < 0.001);
+        assert!((effective_ui_scale(3840, 2160, 1.0) - 2.0).abs() < 0.001);
+        assert!((effective_ui_scale(960, 540, 1.0) - 0.75).abs() < 0.001);
+        assert!((effective_ui_scale(1920, 1080, 1.5) - 1.5).abs() < 0.001);
+        let (lx, ly) = scale_pointer(1920.0, 1080.0, 3840, 2160, 1.0);
+        assert!((lx - 960.0).abs() < 0.01 && (ly - 540.0).abs() < 0.01);
     }
 }

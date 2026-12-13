@@ -171,8 +171,26 @@ impl NetServices {
             });
         #[cfg(target_arch = "wasm32")]
         {
-            // No threads on web: ZIP lookup is a no-op (fetch arrives in 4c).
-            drop((zip, coords, on_done));
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = lookup_us_zip_web(&zip).await;
+                if let Ok(ref ok) = res
+                    && let Ok(mut c) = coords.lock()
+                {
+                    *c = (ok.lat, ok.lon);
+                }
+                if let Ok(mut slot) = on_done.lock() {
+                    *slot = Some(match res {
+                        Ok(r) => r,
+                        Err(e) => ZipLookupResult {
+                            ok: false,
+                            lat: 0.0,
+                            lon: 0.0,
+                            tz_offset: -6,
+                            label: format!("ZIP error: {e}"),
+                        },
+                    });
+                }
+            });
         }
     }
 
@@ -522,24 +540,41 @@ fn fetch_nws_weather(_lat: f64, _lon: f64) -> Result<WeatherData> {
     bail!("weather unavailable in browser")
 }
 
-/// Web weather worker: polls `api.weather.gov` via `fetch` every 15 minutes
-/// (or when coordinates change). api.weather.gov sends CORS headers, so the
-/// browser can read the JSON directly.
+/// Interval before retrying a failed web weather request.
+#[cfg(target_arch = "wasm32")]
+const WEATHER_RETRY_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Web weather worker: polls `api.weather.gov` via browser `fetch` every 15 minutes
+/// (with fast 20-second retries on failure and automatic Open-Meteo CORS fallback).
 #[cfg(target_arch = "wasm32")]
 async fn weather_worker_web(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f64, f64)>>) {
-    let mut last_weather: Option<crate::time::Instant> = None;
+    let mut last_attempt: Option<crate::time::Instant> = None;
+    let mut last_ok = false;
     let mut last_coords = (0.0_f64, 0.0_f64);
     loop {
-        let cur_coords = coords.lock().map(|c| *c).unwrap_or((27.3364, -82.5307));
-        let due = last_weather
-            .is_none_or(|t| t.elapsed() >= WEATHER_REFRESH_INTERVAL)
-            || cur_coords != last_coords;
+        let cur_coords = coords.lock().map(|c| *c).unwrap_or((42.1675, -87.8970));
+        let wait_dur = if last_ok {
+            WEATHER_REFRESH_INTERVAL
+        } else {
+            WEATHER_RETRY_INTERVAL
+        };
+        let due = last_attempt.is_none_or(|t| t.elapsed() >= wait_dur) || cur_coords != last_coords;
         if due {
             last_coords = cur_coords;
-            match fetch_nws_weather_web(cur_coords.0, cur_coords.1).await {
+            let fetched = match fetch_nws_weather_web(cur_coords.0, cur_coords.1).await {
+                Ok(w) => Ok(w),
+                Err(nws_err) => {
+                    log::warn!("NWS web fetch failed ({nws_err:#}); trying Open-Meteo fallback");
+                    fetch_open_meteo_weather_web(cur_coords.0, cur_coords.1)
+                        .await
+                        .map_err(|om_err| anyhow::anyhow!("NWS: {nws_err}; Open-Meteo: {om_err}"))
+                }
+            };
+            match fetched {
                 Ok(w) => {
+                    last_ok = true;
                     log::info!(
-                        "NWS weather updated: {} {}{} ({})",
+                        "Web weather updated: {} {}{} ({})",
                         w.location_name,
                         w.temp,
                         w.unit,
@@ -551,20 +586,57 @@ async fn weather_worker_web(state: Arc<Mutex<NetSnapshot>>, coords: Arc<Mutex<(f
                     }
                 }
                 Err(err) => {
-                    log::warn!("NWS weather fetch failed: {err:#}");
+                    last_ok = false;
+                    log::warn!("Web weather fetch failed: {err:#}");
                     if let Ok(mut guard) = state.lock() {
                         guard.weather_error = Some(format!("{err}"));
                     }
                 }
             }
-            last_weather = Some(crate::time::Instant::now());
+            last_attempt = Some(crate::time::Instant::now());
         }
-        crate::techhurts::web_sleep(10_000).await;
+        crate::techhurts::web_sleep(5_000).await;
     }
 }
 
-/// Fetches current hourly and next-period forecast from `api.weather.gov`
-/// through the browser `fetch` API.
+/// Resolves a 5-digit US ZIP code via `api.zippopotam.us` using browser `fetch`.
+#[cfg(target_arch = "wasm32")]
+async fn lookup_us_zip_web(zip: &str) -> Result<ZipLookupResult> {
+    let trimmed = zip.trim();
+    if trimmed.len() != 5 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("Enter a 5-digit US ZIP");
+    }
+    let url = format!("https://api.zippopotam.us/us/{trimmed}");
+    let bytes = crate::techhurts::web_fetch_bytes(&url).await?;
+    #[derive(Deserialize)]
+    struct ZipResp {
+        places: Vec<ZipPlace>,
+    }
+    #[derive(Deserialize)]
+    struct ZipPlace {
+        #[serde(rename = "place name")]
+        place_name: String,
+        #[serde(rename = "state abbreviation")]
+        state_abbr: String,
+        latitude: String,
+        longitude: String,
+    }
+    let resp: ZipResp = serde_json::from_slice(&bytes).context("invalid ZIP response")?;
+    let p = resp.places.into_iter().next().context("ZIP not found")?;
+    let lat: f64 = p.latitude.parse().context("invalid latitude")?;
+    let lon: f64 = p.longitude.parse().context("invalid longitude")?;
+    let tz_offset = (lon / 15.0).round().clamp(-10.0, -4.0) as i32;
+    Ok(ZipLookupResult {
+        ok: true,
+        lat,
+        lon,
+        tz_offset,
+        label: format!("{}, {}", p.place_name, p.state_abbr),
+    })
+}
+
+/// Fetches current hourly and 7-day forecast from `api.weather.gov` through
+/// the browser `fetch` API, falling back to 7-day periods if `forecastHourly` fails.
 #[cfg(target_arch = "wasm32")]
 async fn fetch_nws_weather_web(lat: f64, lon: f64) -> Result<WeatherData> {
     let points_url = format!("https://api.weather.gov/points/{lat:.4},{lon:.4}");
@@ -577,16 +649,6 @@ async fn fetch_nws_weather_web(lat: f64, lon: f64) -> Result<WeatherData> {
         .relative_location
         .map(|r| format!("{}, {}", r.properties.city, r.properties.state))
         .unwrap_or_else(|| format!("{lat:.2}, {lon:.2}"));
-
-    let hourly_bytes = crate::techhurts::web_fetch_bytes(&points.properties.forecast_hourly).await?;
-    let hourly: ForecastResp =
-        serde_json::from_slice(&hourly_bytes).context("failed to parse weather.gov hourly JSON")?;
-
-    let cur = hourly
-        .properties
-        .periods
-        .first()
-        .context("weather.gov hourly returned no periods")?;
 
     let forecast_bytes = crate::techhurts::web_fetch_bytes(&points.properties.forecast).await;
     let forecast_periods: Vec<DayForecast> = forecast_bytes
@@ -608,23 +670,170 @@ async fn fetch_nws_weather_web(lat: f64, lon: f64) -> Result<WeatherData> {
         })
         .unwrap_or_default();
 
+    let hourly_cur = crate::techhurts::web_fetch_bytes(&points.properties.forecast_hourly)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<ForecastResp>(&b).ok())
+        .and_then(|h| h.properties.periods.into_iter().next());
+
     let next_period = forecast_periods
         .get(1)
         .map(|p| format!("{}: {}°{} • {}", p.name, p.temp, p.unit, p.short_forecast))
         .unwrap_or_default();
 
+    if let Some(cur) = hourly_cur {
+        Ok(WeatherData {
+            location_name,
+            temp: cur.temperature,
+            unit: cur.temperature_unit,
+            short_forecast: cur.short_forecast,
+            wind: format!("{} {}", cur.wind_speed, cur.wind_direction),
+            humidity: cur
+                .relative_humidity
+                .as_ref()
+                .and_then(|h| h.value)
+                .map(|v| v.round() as i32),
+            next_period,
+            forecast_7day: forecast_periods,
+        })
+    } else if let Some(first) = forecast_periods.first().cloned() {
+        Ok(WeatherData {
+            location_name,
+            temp: first.temp,
+            unit: first.unit,
+            short_forecast: first.short_forecast,
+            wind: first.wind,
+            humidity: None,
+            next_period,
+            forecast_7day: forecast_periods,
+        })
+    } else {
+        bail!("weather.gov returned no hourly or 7-day periods")
+    }
+}
+
+/// Fetches current + 7-day weather from Open-Meteo (`access-control-allow-origin: *`)
+/// as a CORS-friendly fallback when `api.weather.gov` is unavailable.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_open_meteo_weather_web(lat: f64, lon: f64) -> Result<WeatherData> {
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
+         &current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m\
+         &daily=temperature_2m_max,temperature_2m_min,weather_code\
+         &temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
+    );
+    let bytes = crate::techhurts::web_fetch_bytes(&url).await?;
+    parse_open_meteo_weather(&bytes, lat, lon)
+}
+
+/// Maps a WMO weather interpretation code to a concise NWS-style forecast label.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn wmo_code_to_forecast(code: i32) -> &'static str {
+    match code {
+        0 => "Clear",
+        1 => "Mostly Sunny",
+        2 => "Partly Cloudy",
+        3 => "Overcast",
+        45 | 48 => "Fog",
+        51 | 53 | 55 | 56 | 57 => "Light Drizzle",
+        61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 => "Rain",
+        71 | 73 | 75 | 77 | 85 | 86 => "Snow",
+        95 | 96 | 99 => "Thunderstorm",
+        _ => "Partly Cloudy",
+    }
+}
+
+/// Parses an Open-Meteo JSON response into [`WeatherData`].
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn parse_open_meteo_weather(bytes: &[u8], lat: f64, lon: f64) -> Result<WeatherData> {
+    #[derive(Deserialize)]
+    struct OmResp {
+        current: OmCurrent,
+        daily: Option<OmDaily>,
+    }
+    #[derive(Deserialize)]
+    struct OmCurrent {
+        temperature_2m: f32,
+        relative_humidity_2m: Option<f32>,
+        weather_code: i32,
+        wind_speed_10m: f32,
+    }
+    #[derive(Deserialize)]
+    struct OmDaily {
+        time: Vec<String>,
+        temperature_2m_max: Vec<f32>,
+        temperature_2m_min: Vec<f32>,
+        weather_code: Vec<i32>,
+    }
+
+    let om: OmResp = serde_json::from_slice(bytes).context("failed to parse Open-Meteo JSON")?;
+    let mut forecast_7day = Vec::new();
+    if let Some(daily) = om.daily {
+        for i in 0..daily.time.len().min(7) {
+            let label = daily.time.get(i).cloned().unwrap_or_default();
+            let hi = daily.temperature_2m_max.get(i).copied().unwrap_or(om.current.temperature_2m);
+            let lo = daily.temperature_2m_min.get(i).copied().unwrap_or(hi);
+            let desc = wmo_code_to_forecast(daily.weather_code.get(i).copied().unwrap_or(0));
+            forecast_7day.push(DayForecast {
+                name: label.clone(),
+                temp: hi.round() as i32,
+                unit: "F".to_owned(),
+                short_forecast: desc.to_owned(),
+                wind: String::new(),
+            });
+            forecast_7day.push(DayForecast {
+                name: format!("{label} Night"),
+                temp: lo.round() as i32,
+                unit: "F".to_owned(),
+                short_forecast: desc.to_owned(),
+                wind: String::new(),
+            });
+        }
+    }
+    let next_period = forecast_7day
+        .get(1)
+        .map(|p| format!("Low {}°{} • {}", p.temp, p.unit, p.short_forecast))
+        .unwrap_or_default();
+
     Ok(WeatherData {
-        location_name,
-        temp: cur.temperature,
-        unit: cur.temperature_unit.clone(),
-        short_forecast: cur.short_forecast.clone(),
-        wind: format!("{} {}", cur.wind_speed, cur.wind_direction),
-        humidity: cur
-            .relative_humidity
-            .as_ref()
-            .and_then(|h| h.value)
-            .map(|v| v.round() as i32),
+        location_name: format!("{lat:.2}, {lon:.2}"),
+        temp: om.current.temperature_2m.round() as i32,
+        unit: "F".to_owned(),
+        short_forecast: wmo_code_to_forecast(om.current.weather_code).to_owned(),
+        wind: format!("{} mph", om.current.wind_speed_10m.round() as i32),
+        humidity: om.current.relative_humidity_2m.map(|v| v.round() as i32),
         next_period,
-        forecast_7day: forecast_periods,
+        forecast_7day,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_meteo_parser_extracts_current_and_7day() {
+        let json = br#"{
+            "current": {
+                "temperature_2m": 34.6,
+                "relative_humidity_2m": 68.0,
+                "weather_code": 2,
+                "wind_speed_10m": 9.4
+            },
+            "daily": {
+                "time": ["2026-12-13", "2026-12-14"],
+                "temperature_2m_max": [38.2, 41.0],
+                "temperature_2m_min": [24.7, 29.1],
+                "weather_code": [2, 61]
+            }
+        }"#;
+        let w = parse_open_meteo_weather(json, 42.1675, -87.8970).expect("valid Open-Meteo JSON");
+        assert_eq!(w.temp, 35);
+        assert_eq!(w.unit, "F");
+        assert_eq!(w.short_forecast, "Partly Cloudy");
+        assert_eq!(w.wind, "9 mph");
+        assert_eq!(w.humidity, Some(68));
+        assert_eq!(w.forecast_7day.len(), 4);
+        assert_eq!(w.forecast_7day[2].short_forecast, "Rain");
+    }
 }
