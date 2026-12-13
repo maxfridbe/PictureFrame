@@ -376,13 +376,13 @@ fn update_swipe(ctx: &egui::Context, state: &mut CalendarModalState) -> Option<c
 
     match state.drag.phase {
         DragPhase::Idle => {
-            if pressed {
-                if let Some(p) = pos {
-                    // Only the body region swipes; the header keeps its buttons.
-                    if p.y >= SWIPE_BODY_TOP_PX {
-                        state.drag.origin = p;
-                        state.drag.phase = DragPhase::Pending;
-                    }
+            if pressed
+                && let Some(p) = pos
+            {
+                // Only the body region swipes; the header keeps its buttons.
+                if p.y >= SWIPE_BODY_TOP_PX {
+                    state.drag.origin = p;
+                    state.drag.phase = DragPhase::Pending;
                 }
             }
         }
@@ -679,10 +679,10 @@ pub fn draw_calendar_fullscreen(
                         let mut open_editor_for: Option<EventEditor> = None;
                         let mut day_indices: Vec<usize> = Vec::new();
                         for (idx, ev) in events.iter().enumerate() {
-                            if let Some((d, _)) = parse_event_datetime(&ev.when, now_local) {
-                                if d == focus {
-                                    day_indices.push(idx);
-                                }
+                            if let Some((d, _)) = parse_event_datetime(&ev.when, now_local)
+                                && d == focus
+                            {
+                                day_indices.push(idx);
                             }
                         }
 
@@ -883,7 +883,7 @@ pub fn draw_calendar_fullscreen(
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for col in 0..7 {
                                     let offset = row * 7 + col;
-                                    let day_num = offset as i32 + 1 - leading as i32;
+                                    let day_num = offset + 1 - leading as i32;
                                     if day_num < 1 || day_num > n_days as i32 {
                                         // Out-of-month padding cell.
                                         Frame::none()
@@ -1127,10 +1127,8 @@ pub fn draw_calendar_fullscreen(
                                                 let base_y = ui.cursor().min.y;
                                                 for r in 0..n_rows {
                                                     for c in 0..7 {
-                                                        let day_num = r as i32 * 7
-                                                            + c as i32
-                                                            + 1
-                                                            - leading as i32;
+                                                        let day_num =
+                                                            r as i32 * 7 + c + 1 - leading as i32;
                                                         if day_num < 1
                                                             || day_num > n_days as i32
                                                         {
