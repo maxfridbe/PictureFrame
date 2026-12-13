@@ -28,7 +28,7 @@ use crate::frame_state::FrameState;
 use crate::gfx::Gfx;
 use crate::pointer::PointerPhase;
 use crate::renderer::SlideRenderer;
-use crate::ui::UiAction;
+use crate::ui::{GestureEvent, UiAction};
 
 /// Target frame interval (~16 ms), matching android_main's pacing.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -72,6 +72,8 @@ struct App {
     gl_context: Option<PossiblyCurrentContext>,
     last_tick: Instant,
     cursor: Option<(f64, f64)>,
+    mouse_down: bool,
+    pending_gesture: Option<GestureEvent>,
     frame_count: u64,
 }
 
@@ -193,36 +195,58 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left
-                    && let Some((x, y)) = self.cursor {
-                        let phase = match state {
-                            ElementState::Pressed => PointerPhase::Down,
-                            ElementState::Released => PointerPhase::Up,
-                        };
-                        let pending_pair = self.st.web_server.pending_pair();
-                        let pending_quickshare = self.st.quickshare.pending();
-                        let modal_open = self.st.widget_state.is_modal_open(
-                            pending_pair.is_some(),
-                            pending_quickshare.is_some(),
-                        );
-                        self.st
-                            .on_pointer(phase, x as f32, y as f32, modal_open, self.gfx.width);
+                    && let Some((x, y)) = self.cursor
+                {
+                    let phase = match state {
+                        ElementState::Pressed => {
+                            self.mouse_down = true;
+                            PointerPhase::Down
+                        }
+                        ElementState::Released => {
+                            self.mouse_down = false;
+                            PointerPhase::Up
+                        }
+                    };
+                    let pending_pair = self.st.web_server.pending_pair();
+                    let pending_quickshare = self.st.quickshare.pending();
+                    let modal_open = self.st.widget_state.is_modal_open(
+                        pending_pair.is_some(),
+                        pending_quickshare.is_some(),
+                    );
+                    if let Some(gev) = self.st.on_pointer(
+                        phase,
+                        x as f32,
+                        y as f32,
+                        modal_open,
+                        self.gfx.width,
+                    ) {
+                        self.pending_gesture = Some(gev);
                     }
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x, position.y));
-                let pending_pair = self.st.web_server.pending_pair();
-                let pending_quickshare = self.st.quickshare.pending();
-                let modal_open = self.st.widget_state.is_modal_open(
-                    pending_pair.is_some(),
-                    pending_quickshare.is_some(),
-                );
-                self.st.on_pointer(
-                    PointerPhase::Move,
-                    position.x as f32,
-                    position.y as f32,
-                    modal_open,
-                    self.gfx.width,
-                );
+                if self.mouse_down {
+                    let pending_pair = self.st.web_server.pending_pair();
+                    let pending_quickshare = self.st.quickshare.pending();
+                    let modal_open = self.st.widget_state.is_modal_open(
+                        pending_pair.is_some(),
+                        pending_quickshare.is_some(),
+                    );
+                    if let Some(gev) = self.st.on_pointer(
+                        PointerPhase::Move,
+                        position.x as f32,
+                        position.y as f32,
+                        modal_open,
+                        self.gfx.width,
+                    ) {
+                        self.pending_gesture = Some(gev);
+                    }
+                } else {
+                    self.st.raw_input.events.push(egui::Event::PointerMoved(
+                        egui::pos2(position.x as f32, position.y as f32),
+                    ));
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -277,7 +301,7 @@ impl ApplicationHandler for App {
 
         let net_snap = self.st.net_services.snapshot();
         let inputs = FrameInputs {
-            pending_gesture: None,
+            pending_gesture: self.pending_gesture.take(),
             modal_open,
             pending_pair,
             pending_quickshare,
@@ -356,6 +380,8 @@ pub fn run_linux() {
             gl_context: None,
             last_tick: Instant::now(),
             cursor: None,
+            mouse_down: false,
+            pending_gesture: None,
             frame_count: 0,
         })
         .expect("event loop error");

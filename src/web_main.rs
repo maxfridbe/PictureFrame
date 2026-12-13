@@ -21,7 +21,7 @@ use crate::frame_state::FrameState;
 use crate::gfx::Gfx;
 use crate::pointer::PointerPhase;
 use crate::renderer::SlideRenderer;
-use crate::ui::UiAction;
+use crate::ui::{GestureEvent, UiAction};
 use glow::HasContext as _;
 
 struct WebApp {
@@ -36,6 +36,10 @@ struct WebApp {
     /// Diagnostics: accumulated wall time since the last status line.
     diag_accum: f32,
     last_tick: Instant,
+    /// Queued swipe/tap gesture emitted on pointer release, consumed on next tick.
+    pending_gesture: Option<GestureEvent>,
+    /// Active primary pointer ID while pressed (filters out non-pressed hover moves).
+    active_pointer_id: Option<i32>,
     /// Kept alive so the requestAnimationFrame closure is not dropped.
     _raf: Option<Closure<dyn FnMut()>>,
 }
@@ -366,12 +370,13 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         last_idx: None,
         diag_accum: 0.0,
         last_tick: Instant::now(),
+        pending_gesture: None,
+        active_pointer_id: None,
         _raf: None,
     };
 
-    // Mouse events -> on_pointer / on_scroll. The closures reach state via
-    // the shared APP handle (set below), so no `&mut app.st` is needed here.
-    attach_mouse_listeners(&window, &canvas);
+    // Unified Pointer Events (mouse + touch) -> on_pointer / on_scroll.
+    attach_pointer_listeners(&window, &canvas);
 
     // Drive the frame loop with requestAnimationFrame.
     let app_ref = Rc::new(RefCell::new(app));
@@ -449,8 +454,9 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
     };
 
     let net_snap = app.st.net_services.snapshot();
+    let pending_gesture = app.pending_gesture.take();
     let inputs = FrameInputs {
-        pending_gesture: None,
+        pending_gesture,
         modal_open,
         pending_pair,
         pending_quickshare,
@@ -532,34 +538,36 @@ fn tick(app: &Rc<RefCell<WebApp>>) {
         }
 }
 
-fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
-    // The closures own a clone of the canvas element (the `canvas` local in
-    // `start()` is dropped when it returns, and these closures are
-    // `forget()`-ed). State is reached through the shared `APP` handle, NOT a
-    // `RefCell<&mut FrameState>`: `start()` moves `app` into `app_ref` right
-    // after this runs, so a `&mut` reference taken here would dangle (that is
-    // what panicked the real click in fa82f22). `try_borrow_mut` drops the
-    // event if the frame tick holds the borrow — it is re-delivered on the
-    // next mouse move.
-    for (event_name, phase) in [
-        ("mousedown", PointerPhase::Down),
-        ("mouseup", PointerPhase::Up),
-    ] {
+/// Converts a DOM `PointerEvent` into logical egui design coordinates and returns
+/// `(x, y, logical_screen_width)`.
+fn pointer_coords(e: &web_sys::PointerEvent, canvas: &HtmlCanvasElement) -> Option<(f32, f32, i32)> {
+    let rect = canvas.get_bounding_client_rect();
+    let css_w = rect.width().max(1.0) as f32;
+    let css_h = rect.height().max(1.0) as f32;
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+    let px = (e.client_x() as f64 - rect.left()) as f32 / css_w * cw as f32;
+    let py = (e.client_y() as f64 - rect.top()) as f32 / css_h * ch as f32;
+    let scale = crate::pointer::web_ui_scale(cw, ch);
+    let (x, y) = crate::pointer::web_scale_pointer(px, py, cw, ch);
+    let logical_w = (cw as f32 / scale).round().max(1.0) as i32;
+    Some((x, y, logical_w))
+}
+
+fn attach_pointer_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
+    // Unified Pointer Events handle both mouse and touchscreen cleanly.
+    // Pointer capture keeps drags/swipes alive even if the cursor leaves the canvas.
+    {
         let canvas_c = canvas.clone();
-        let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
-            let rect = match e.target()
-                .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
-            {
-                Some(r) => r,
-                None => return,
+        let closure = Closure::wrap(Box::new(move |e: web_sys::PointerEvent| {
+            // Only track primary button (0) or touch/pen contacts.
+            if e.pointer_type() == "mouse" && e.button() != 0 {
+                return;
+            }
+            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
+                return;
             };
-            // Web-only: CSS px -> canvas px -> egui design points, so hit-
-            // testing lines up with the scaled UI (see pointer.rs).
-            let css_w = rect.width().max(1.0) as f32;
-            let css_h = rect.height().max(1.0) as f32;
-            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas_c.width() as f32;
-            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas_c.height() as f32;
-            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas_c.width() as i32, canvas_c.height() as i32);
+            let _ = canvas_c.set_pointer_capture(e.pointer_id());
             APP.with(|app| {
                 let Some(app_rc) = app.borrow().clone() else {
                     return;
@@ -567,36 +575,35 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
                 let Ok(mut app) = app_rc.try_borrow_mut() else {
                     return;
                 };
+                if app.active_pointer_id.is_some() {
+                    return;
+                }
+                app.active_pointer_id = Some(e.pointer_id());
                 let pending_pair = app.st.web_server.pending_pair();
                 let pending_quickshare = app.st.quickshare.pending();
                 let modal_open = app.st.widget_state.is_modal_open(
                     pending_pair.is_some(),
                     pending_quickshare.is_some(),
                 );
-                app.st
-                    .on_pointer(phase, x, y, modal_open, canvas_c.width() as i32);
+                if let Some(gev) =
+                    app.st
+                        .on_pointer(PointerPhase::Down, x, y, modal_open, logical_w)
+                {
+                    app.pending_gesture = Some(gev);
+                }
             });
-        }) as Box<dyn FnMut(web_sys::MouseEvent)>);
-        let _ = canvas.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
+        }) as Box<dyn FnMut(web_sys::PointerEvent)>);
+        let _ =
+            canvas.add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
         closure.forget();
     }
 
-    // Mouse move -> PointerPhase::Move.
     {
         let canvas_c = canvas.clone();
-        let closure = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
-            let rect = match e.target()
-                .and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.get_bounding_client_rect())
-            {
-                Some(r) => r,
-                None => return,
+        let closure = Closure::wrap(Box::new(move |e: web_sys::PointerEvent| {
+            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
+                return;
             };
-            // Web-only: CSS px -> canvas px -> egui design points (see pointer.rs).
-            let css_w = rect.width().max(1.0) as f32;
-            let css_h = rect.height().max(1.0) as f32;
-            let x = (e.client_x() as f64 - rect.left()) as f32 / css_w * canvas_c.width() as f32;
-            let y = (e.client_y() as f64 - rect.top()) as f32 / css_h * canvas_c.height() as f32;
-            let (x, y) = crate::pointer::web_scale_pointer(x, y, canvas_c.width() as i32, canvas_c.height() as i32);
             APP.with(|app| {
                 let Some(app_rc) = app.borrow().clone() else {
                     return;
@@ -604,22 +611,68 @@ fn attach_mouse_listeners(_window: &Window, canvas: &HtmlCanvasElement) {
                 let Ok(mut app) = app_rc.try_borrow_mut() else {
                     return;
                 };
+                if app.active_pointer_id == Some(e.pointer_id()) {
+                    let pending_pair = app.st.web_server.pending_pair();
+                    let pending_quickshare = app.st.quickshare.pending();
+                    let modal_open = app.st.widget_state.is_modal_open(
+                        pending_pair.is_some(),
+                        pending_quickshare.is_some(),
+                    );
+                    if let Some(gev) =
+                        app.st
+                            .on_pointer(PointerPhase::Move, x, y, modal_open, logical_w)
+                    {
+                        app.pending_gesture = Some(gev);
+                    }
+                } else {
+                    // Hover move without button held: forward only to egui so hover highlights
+                    // work without triggering touch-proximity or interfering with hold/drag state.
+                    app.st
+                        .raw_input
+                        .events
+                        .push(egui::Event::PointerMoved(egui::pos2(x, y)));
+                }
+            });
+        }) as Box<dyn FnMut(web_sys::PointerEvent)>);
+        let _ =
+            canvas.add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+
+    for (event_name, phase) in [
+        ("pointerup", PointerPhase::Up),
+        ("pointercancel", PointerPhase::Cancel),
+    ] {
+        let canvas_c = canvas.clone();
+        let closure = Closure::wrap(Box::new(move |e: web_sys::PointerEvent| {
+            let Some((x, y, logical_w)) = pointer_coords(&e, &canvas_c) else {
+                return;
+            };
+            let _ = canvas_c.release_pointer_capture(e.pointer_id());
+            APP.with(|app| {
+                let Some(app_rc) = app.borrow().clone() else {
+                    return;
+                };
+                let Ok(mut app) = app_rc.try_borrow_mut() else {
+                    return;
+                };
+                if app.active_pointer_id != Some(e.pointer_id()) {
+                    return;
+                }
+                app.active_pointer_id = None;
                 let pending_pair = app.st.web_server.pending_pair();
                 let pending_quickshare = app.st.quickshare.pending();
                 let modal_open = app.st.widget_state.is_modal_open(
                     pending_pair.is_some(),
                     pending_quickshare.is_some(),
                 );
-                app.st.on_pointer(
-                    PointerPhase::Move,
-                    x,
-                    y,
-                    modal_open,
-                    canvas_c.width() as i32,
-                );
+                if let Some(gev) = app.st.on_pointer(phase, x, y, modal_open, logical_w) {
+                    app.pending_gesture = Some(gev);
+                }
             });
-        }) as Box<dyn FnMut(web_sys::MouseEvent)>);
-        let _ = canvas.add_event_listener_with_callback("mousemove", closure.as_ref().unchecked_ref());
+        }) as Box<dyn FnMut(web_sys::PointerEvent)>);
+        let _ =
+            canvas.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
         closure.forget();
     }
 
