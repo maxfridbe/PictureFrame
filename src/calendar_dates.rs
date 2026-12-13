@@ -80,6 +80,14 @@ pub fn week_start_mon(date: NaiveDate) -> NaiveDate {
     date - chrono::Duration::days(weekday_mon0(date) as i64)
 }
 
+/// The week offset (in weeks relative to `today`) such that the week starting
+/// at `today + offset * 7` days contains `date`. Used when switching into the
+/// Week view so it honours the date currently being looked at instead of
+/// snapping back to the current week.
+pub fn week_offset_for(today: NaiveDate, date: NaiveDate) -> i64 {
+    (date - today).num_days().div_euclid(7)
+}
+
 /// Swipe decision for a horizontal drag delta.
 ///
 /// - `dx > threshold` (finger moved right) -> [`Swipe::Prev`]
@@ -177,6 +185,32 @@ mod tests {
         // 2025-07-07 Monday -> 0, 2025-07-13 Sunday -> 6.
         assert_eq!(weekday_mon0(date(2025, 7, 7)), 0);
         assert_eq!(weekday_mon0(date(2025, 7, 13)), 6);
+    }
+
+    #[test]
+    fn week_offset_for_maps_date_to_containing_week() {
+        // The week grid is anchored to today's weekday (week = [today+7o, today+7o+6]),
+        // so week_offset_for must return the offset whose week contains `date`.
+        let today = date(2026, 12, 12);
+        // The reviewer's scenario: focus March 1 2027 while looking at Year
+        // view; switching to Week must land on the week containing it, not
+        // the current week.
+        let target = date(2027, 3, 1);
+        let off = week_offset_for(today, target);
+        let anchor = today + chrono::Duration::days(off * 7);
+        assert!(anchor <= target && target < anchor + chrono::Duration::days(7));
+        // Today itself -> offset 0.
+        assert_eq!(week_offset_for(today, today), 0);
+        // A few days ahead of today stays in the current week.
+        assert_eq!(week_offset_for(today, today + chrono::Duration::days(3)), 0);
+        // A few days behind today belongs to the previous week grid.
+        let off_back = week_offset_for(today, today - chrono::Duration::days(3));
+        let anchor_back = today + chrono::Duration::days(off_back * 7);
+        assert!(anchor_back <= today - chrono::Duration::days(3)
+            && today - chrono::Duration::days(3) < anchor_back + chrono::Duration::days(7));
+        // Exactly one week ahead -> +1; two weeks behind -> -2.
+        assert_eq!(week_offset_for(today, today + chrono::Duration::days(7)), 1);
+        assert_eq!(week_offset_for(today, today - chrono::Duration::days(14)), -2);
     }
 
     #[test]

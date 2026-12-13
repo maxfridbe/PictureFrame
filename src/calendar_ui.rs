@@ -572,10 +572,18 @@ pub fn draw_calendar_fullscreen(
                                             .min_size(Vec2::new(72.0, 34.0));
                                             if ui.add(btn).clicked() && !active {
                                                 state.view = v;
-                                                if v != CalView::Week
-                                                    && state.focus.is_none()
-                                                {
-                                                    state.focus = Some(week_start);
+                                                match v {
+                                                    // Honour the date being looked at.
+                                                    CalView::Week => {
+                                                        let f = state.focus.unwrap_or(week_start);
+                                                        state.week_offset = cal_dates::week_offset_for(today, f);
+                                                        state.focus = None;
+                                                    }
+                                                    _ => {
+                                                        if state.focus.is_none() {
+                                                            state.focus = Some(week_start);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
