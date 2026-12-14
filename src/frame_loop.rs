@@ -60,8 +60,19 @@ impl FrameState {
         };
         let width = gfx.width;
         let height = gfx.height;
+        let ppp = crate::pointer::effective_ui_scale(width, height, self.cfg.ui_scale);
 
-        if let Some(offset_px) = carousel_offset {
+        // Seamless release frame: on the frame `PointerPhase::Up` fires, `hold.live_drag_dx()`
+        // has just cleared and `swipe_anim` is created after the UI pass below. Preserve the
+        // release `dx` for this frame so the photo NEVER snaps back to 0px for 1 frame!
+        let render_offset_px = effective_carousel_offset_px(
+            carousel_offset,
+            self.swipe_anim.is_some(),
+            inputs.pending_gesture,
+            ppp,
+        );
+
+        if let Some(offset_px) = render_offset_px {
             renderer.draw_carousel(
                 width,
                 height,
@@ -163,7 +174,6 @@ impl FrameState {
 
         if need_ui {
             self.raw_input.time = Some(self.start_time.elapsed().as_secs_f64());
-            let ppp = crate::pointer::effective_ui_scale(width, height, self.cfg.ui_scale);
             // One-time diagnostic (web): the layout sees width/height/ppp.
             #[cfg(target_arch = "wasm32")]
             if !DIAG_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -444,7 +454,7 @@ impl FrameState {
                         crate::alog("Gesture: SwipeLeft -> Card Next");
                         if self.next_slide.is_some() {
                             self.swipe_anim = Some(crate::frame_state::SwipeAnim {
-                                start_px: dx,
+                                start_px: dx * ppp,
                                 target_px: -stride_px,
                                 elapsed: 0.0,
                                 duration: SWIPE_ANIM_SECS,
@@ -458,7 +468,7 @@ impl FrameState {
                         crate::alog("Gesture: SwipeRight -> Card Prev");
                         if self.prev_slide.is_some() {
                             self.swipe_anim = Some(crate::frame_state::SwipeAnim {
-                                start_px: dx,
+                                start_px: dx * ppp,
                                 target_px: stride_px,
                                 elapsed: 0.0,
                                 duration: SWIPE_ANIM_SECS,
@@ -470,7 +480,7 @@ impl FrameState {
                     }
                     GestureEvent::SwipeSpringBack(dx) => {
                         self.swipe_anim = Some(crate::frame_state::SwipeAnim {
-                            start_px: dx,
+                            start_px: dx * ppp,
                             target_px: 0.0,
                             elapsed: 0.0,
                             duration: 0.18,
@@ -795,3 +805,66 @@ fn set_adb_debug_async(enabled: bool) {
 }
 #[cfg(not(target_os = "android"))]
 fn set_adb_debug_async(_enabled: bool) {}
+
+/// Computes the physical-pixel carousel offset for `draw_carousel`, preserving
+/// the release `dx` on the exact frame a swipe gesture is emitted so the card
+/// never snaps back to `0px` for one frame before `SwipeAnim` begins.
+fn effective_carousel_offset_px(
+    carousel_offset: Option<f32>,
+    has_swipe_anim: bool,
+    pending_gesture: Option<GestureEvent>,
+    ppp: f32,
+) -> Option<f32> {
+    if let Some(off) = carousel_offset {
+        return Some(if has_swipe_anim { off } else { off * ppp });
+    }
+    match pending_gesture {
+        Some(
+            GestureEvent::SwipeLeft(dx)
+            | GestureEvent::SwipeRight(dx)
+            | GestureEvent::SwipeSpringBack(dx),
+        ) => Some(dx * ppp),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_frame_preserves_swipe_offset_without_snap_back() {
+        // On PointerPhase::Up, live_drag_dx() is None and swipe_anim is not yet set,
+        // so pending_gesture must supply the physical offset for that frame.
+        assert_eq!(
+            effective_carousel_offset_px(None, false, Some(GestureEvent::SwipeLeft(-320.0)), 1.0),
+            Some(-320.0)
+        );
+        assert_eq!(
+            effective_carousel_offset_px(None, false, Some(GestureEvent::SwipeRight(240.0)), 2.0),
+            Some(480.0)
+        );
+        assert_eq!(
+            effective_carousel_offset_px(
+                None,
+                false,
+                Some(GestureEvent::SwipeSpringBack(-80.0)),
+                1.0
+            ),
+            Some(-80.0)
+        );
+        assert_eq!(
+            effective_carousel_offset_px(None, false, Some(GestureEvent::Tap), 1.0),
+            None
+        );
+        // Active live drag scales by ppp; active SwipeAnim is already in physical pixels.
+        assert_eq!(
+            effective_carousel_offset_px(Some(-150.0), false, None, 2.0),
+            Some(-300.0)
+        );
+        assert_eq!(
+            effective_carousel_offset_px(Some(-600.0), true, None, 2.0),
+            Some(-600.0)
+        );
+    }
+}

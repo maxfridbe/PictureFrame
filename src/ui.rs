@@ -22,13 +22,16 @@ const LONG_PRESS_DURATION: Duration = Duration::from_millis(550);
 const LONG_PRESS_MAX_DRAG_PX: f32 = 42.0;
 
 /// Minimum horizontal drag distance in pixels before locking into interactive card-swipe mode.
-const DRAG_LOCK_PX: f32 = 22.0;
+const DRAG_LOCK_PX: f32 = 12.0;
 
 /// Minimum horizontal drag distance in pixels to commit a fast flick swipe.
-const SWIPE_MIN_DIST_PX: f32 = 90.0;
+const SWIPE_MIN_DIST_PX: f32 = 60.0;
 
 /// Horizontal drag fraction of screen width (when released slowly) required to commit a swipe.
-const SWIPE_COMMIT_FRACTION: f32 = 0.18;
+const SWIPE_COMMIT_FRACTION: f32 = 0.12;
+
+/// Recent horizontal velocity threshold (logical px/s) that commits a flick even on short drags.
+const SWIPE_FLICK_VEL_PX_S: f32 = 320.0;
 
 /// Maximum tap duration for quick tap-to-pause.
 const TAP_MAX_DURATION: Duration = Duration::from_millis(420);
@@ -217,8 +220,11 @@ fn count_images_shallow(dir: &Path) -> usize {
 #[derive(Default)]
 pub struct HoldDetector {
     down_at: Option<Instant>,
+    last_move_at: Option<Instant>,
     down_pos: [f32; 2],
     last_pos: [f32; 2],
+    /// Exponentially smoothed horizontal velocity (logical px/s) for crisp flick detection.
+    vel_x: f32,
     dragged: bool,
     dragging_horiz: bool,
     triggered: bool,
@@ -227,9 +233,12 @@ pub struct HoldDetector {
 impl HoldDetector {
     /// Records pointer down coordinates.
     pub fn on_down(&mut self, x: f32, y: f32) {
-        self.down_at = Some(Instant::now());
+        let now = Instant::now();
+        self.down_at = Some(now);
+        self.last_move_at = Some(now);
         self.down_pos = [x, y];
         self.last_pos = [x, y];
+        self.vel_x = 0.0;
         self.dragged = false;
         self.dragging_horiz = false;
         self.triggered = false;
@@ -238,10 +247,19 @@ impl HoldDetector {
     /// Updates pointer coordinates, locking horizontal card drag or cancelling long-press.
     pub fn on_move(&mut self, x: f32, y: f32) {
         if self.down_at.is_some() {
+            let now = Instant::now();
+            if let Some(prev_t) = self.last_move_at {
+                let dt = (now - prev_t).as_secs_f32();
+                if dt >= 0.002 && dt <= 0.25 {
+                    let inst_vel = (x - self.last_pos[0]) / dt;
+                    self.vel_x = self.vel_x * 0.45 + inst_vel * 0.55;
+                }
+            }
+            self.last_move_at = Some(now);
             self.last_pos = [x, y];
             let dx = x - self.down_pos[0];
             let dy = y - self.down_pos[1];
-            if !self.dragging_horiz && dx.abs() >= DRAG_LOCK_PX && dx.abs() > dy.abs() * 1.15 {
+            if !self.dragging_horiz && dx.abs() >= DRAG_LOCK_PX && dx.abs() > dy.abs() * 1.05 {
                 self.dragging_horiz = true;
                 self.dragged = true;
             }
@@ -261,12 +279,13 @@ impl HoldDetector {
                 let dy = y - self.down_pos[1];
                 let elapsed_ms = start.elapsed().as_millis();
                 let commit_px = (screen_w * SWIPE_COMMIT_FRACTION).max(SWIPE_MIN_DIST_PX);
-                let fast_flick = elapsed_ms <= 380 && dx.abs() >= SWIPE_MIN_DIST_PX;
-                if self.dragging_horiz || (dx.abs() >= SWIPE_MIN_DIST_PX && dx.abs() > dy.abs() * 1.2)
+                let fast_flick = (elapsed_ms <= 450 && dx.abs() >= SWIPE_MIN_DIST_PX)
+                    || (self.vel_x.abs() >= SWIPE_FLICK_VEL_PX_S && dx.abs() >= 45.0);
+                if self.dragging_horiz || (dx.abs() >= SWIPE_MIN_DIST_PX && dx.abs() > dy.abs() * 1.1)
                 {
-                    if dx <= -commit_px || (fast_flick && dx < 0.0) {
+                    if dx <= -commit_px || (fast_flick && (dx < 0.0 || self.vel_x < -SWIPE_FLICK_VEL_PX_S)) {
                         Some(GestureEvent::SwipeLeft(dx))
-                    } else if dx >= commit_px || (fast_flick && dx > 0.0) {
+                    } else if dx >= commit_px || (fast_flick && (dx > 0.0 || self.vel_x > SWIPE_FLICK_VEL_PX_S)) {
                         Some(GestureEvent::SwipeRight(dx))
                     } else {
                         Some(GestureEvent::SwipeSpringBack(dx))
@@ -281,6 +300,8 @@ impl HoldDetector {
             None
         };
         self.down_at = None;
+        self.last_move_at = None;
+        self.vel_x = 0.0;
         self.dragged = false;
         self.dragging_horiz = false;
         self.triggered = false;
@@ -290,6 +311,8 @@ impl HoldDetector {
     /// Clears gesture state without emitting an event.
     pub fn cancel(&mut self) {
         self.down_at = None;
+        self.last_move_at = None;
+        self.vel_x = 0.0;
         self.dragged = false;
         self.dragging_horiz = false;
         self.triggered = false;
