@@ -210,6 +210,7 @@ pub enum WidgetAction {
     RadioToggle,
     RadioPrev,
     RadioNext,
+    RadioSelect(usize),
     RadioVolUp,
     RadioVolDown,
     WidgetMoved,
@@ -458,6 +459,8 @@ pub struct WidgetState {
     alarm_flash_t0: Instant,
     /// Fullscreen Skylight-style 4x2 editable week calendar modal.
     calendar_modal: CalendarModalState,
+    /// Whether the scrollable internet radio station picker modal is open.
+    radio_picker_open: bool,
 }
 
 impl WidgetState {
@@ -495,6 +498,7 @@ impl WidgetState {
             forecast_until: None,
             alarm_flash_t0: Instant::now(),
             calendar_modal: CalendarModalState::default(),
+            radio_picker_open: false,
         };
         state.poll_if_due();
         state
@@ -522,6 +526,7 @@ impl WidgetState {
     pub fn is_modal_open(&self, has_pending_pair: bool, has_pending_quickshare: bool) -> bool {
         self.goes_inspector.open
             || self.calendar_modal.open
+            || self.radio_picker_open
             || self.forecast_until.is_some()
             || self.timer.is_finished()
             || has_pending_pair
@@ -1089,12 +1094,18 @@ impl WidgetState {
                                 );
                             });
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(&radio.station_name)
-                                    .size(19.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}  ▾", radio.station_name))
+                                        .size(19.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .sense(Sense::click()),
                             );
+                            if name_resp.clicked() && !dragging {
+                                self.radio_picker_open = true;
+                            }
                             ui.label(
                                 RichText::new(&radio.station_desc)
                                     .size(12.0)
@@ -1232,7 +1243,10 @@ impl WidgetState {
                                 ui.add_space(4.0);
                                 if let Some(tex) = self.satellites.goes_tex.as_ref() {
                                     let dim = (rail_w - 36.0).min(210.0);
-                                    ui.image((tex.id(), Vec2::splat(dim)));
+                                    ui.add(
+                                        egui::Image::new((tex.id(), Vec2::splat(dim)))
+                                            .rounding(Rounding::same(16.0)),
+                                    );
                                     ui.label(
                                         RichText::new(&self.satellites.goes_label)
                                             .size(11.0)
@@ -1302,7 +1316,10 @@ impl WidgetState {
                                 ui.add_space(4.0);
                                 if let Some(tex) = self.satellites.himawari_tex.as_ref() {
                                     let dim = (rail_w - 36.0).min(210.0);
-                                    ui.image((tex.id(), Vec2::splat(dim)));
+                                    ui.add(
+                                        egui::Image::new((tex.id(), Vec2::splat(dim)))
+                                            .rounding(Rounding::same(16.0)),
+                                    );
                                     ui.label(
                                         RichText::new(&self.satellites.himawari_label)
                                             .size(11.0)
@@ -1899,6 +1916,13 @@ impl WidgetState {
             self.draw_goes_inspector(ctx, screen);
         }
 
+        // 4f. Scrollable Internet Radio Station Picker Modal
+        if self.radio_picker_open
+            && let Some(picked_idx) = self.draw_radio_picker(ctx, screen, radio)
+        {
+            action = WidgetAction::RadioSelect(picked_idx);
+        }
+
         // 4d. Full-Screen Flashing Timer Alarm Overlay (tap anywhere to clear audio + flash)
         if self.timer.is_finished() {
             let phase = (self.alarm_flash_t0.elapsed().as_secs_f32() * 4.5).sin() * 0.5 + 0.5;
@@ -2128,6 +2152,8 @@ impl WidgetState {
         let expanded = self.qr_expanded;
         let qr_px = if expanded { 228.0_f32 } else { 48.0_f32 };
         let pad = if expanded { 12.0_f32 } else { 5.0_f32 };
+        // 40% faded out (60% opacity) when collapsed; full 100% opacity when tapped/expanded.
+        let qr_alpha: u8 = if expanded { 255 } else { 153 };
 
         let mut toggled = false;
         egui::Area::new(egui::Id::new("w_corner_qr"))
@@ -2138,7 +2164,7 @@ impl WidgetState {
                     .fill(if expanded {
                         Color32::from_rgba_unmultiplied(15, 23, 42, 235)
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 130)
                     })
                     .rounding(Rounding::same(if expanded { 14.0 } else { 6.0 }))
                     .inner_margin(Margin::same(pad))
@@ -2150,10 +2176,15 @@ impl WidgetState {
                                 toggled = true;
                             }
                             let p = ui.painter();
-                            p.rect_filled(rect, 4.0, Color32::WHITE);
+                            p.rect_filled(
+                                rect,
+                                4.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, qr_alpha),
+                            );
                             let quiet = if expanded { 8.0 } else { 2.0 };
                             let inner = rect.shrink(quiet);
                             let cell = inner.width() / (mod_w.max(1) as f32);
+                            let mod_color = Color32::from_rgba_unmultiplied(0, 0, 0, qr_alpha);
                             for row in 0..mod_w {
                                 for col in 0..mod_w {
                                     if bits[row * mod_w + col] {
@@ -2164,7 +2195,7 @@ impl WidgetState {
                                             ),
                                             Vec2::splat(cell.ceil().max(1.0)),
                                         );
-                                        p.rect_filled(m, 0.0, Color32::BLACK);
+                                        p.rect_filled(m, 0.0, mod_color);
                                     }
                                 }
                             }
@@ -2188,6 +2219,148 @@ impl WidgetState {
         if toggled {
             self.qr_expanded = !self.qr_expanded;
         }
+    }
+
+    /// Renders the scrollable internet radio station picker modal.
+    fn draw_radio_picker(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        radio: &RadioStatus,
+    ) -> Option<usize> {
+        let mut selected: Option<usize> = None;
+        let mut close_now = false;
+
+        // Dimmed scrim behind the picker; tapping outside dismisses.
+        egui::Area::new(egui::Id::new("w_radio_picker_scrim"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(4, 6, 14, 170));
+                if resp.clicked() {
+                    close_now = true;
+                }
+            });
+
+        let panel_w = (screen.width() * 0.44).clamp(420.0, 620.0);
+        let panel_h = (screen.height() * 0.72).clamp(360.0, 680.0);
+        egui::Area::new(egui::Id::new("w_radio_picker_card"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(15, 18, 32, 245))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(192, 132, 252, 90),
+                    ))
+                    .rounding(Rounding::same(18.0))
+                    .inner_margin(Margin::same(20.0))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w);
+                        ui.set_max_height(panel_h);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}  Select Radio Station", icons::RADIO))
+                                    .size(22.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if glass_pill(ui, "Close", 14.0) {
+                                        close_now = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(panel_h - 70.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (idx, (name, desc, _url)) in
+                                    crate::radio::DEFAULT_STATIONS.iter().enumerate()
+                                {
+                                    let is_cur = idx == radio.station_idx;
+                                    let row_fill = if is_cur {
+                                        Color32::from_rgba_unmultiplied(109, 40, 217, 175)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(30, 41, 59, 170)
+                                    };
+                                    let row_resp = Frame::none()
+                                        .fill(row_fill)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if is_cur {
+                                                Color32::from_rgb(216, 180, 254)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                                            },
+                                        ))
+                                        .rounding(Rounding::same(12.0))
+                                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(panel_w - 36.0);
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(*name)
+                                                            .size(18.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(*desc)
+                                                            .size(13.0)
+                                                            .color(Color32::from_rgba_unmultiplied(
+                                                                203, 213, 225, 220,
+                                                            )),
+                                                    );
+                                                });
+                                                if is_cur {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let badge = if radio.playing {
+                                                                "PLAYING"
+                                                            } else {
+                                                                "SELECTED"
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(badge)
+                                                                    .size(12.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        233, 213, 255,
+                                                                    )),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+                                    if row_resp.clicked() {
+                                        selected = Some(idx);
+                                        close_now = true;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    });
+            });
+
+        if close_now {
+            self.radio_picker_open = false;
+        }
+        selected
     }
 
     /// Renders the fullscreen high-res GOES-19 East pan/zoom satellite inspector with progress bar.

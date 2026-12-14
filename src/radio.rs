@@ -75,6 +75,41 @@ pub const DEFAULT_STATIONS: &[(&str, &str, &str)] = &[
         "SomaFM • Hacker Beats",
         "https://ice1.somafm.com/defcon-128-mp3",
     ),
+    (
+        "Secret Agent",
+        "SomaFM • Downtempo Lounge",
+        "https://ice1.somafm.com/secretagent-128-mp3",
+    ),
+    (
+        "Seven Inch Soul",
+        "SomaFM • Vintage Soul 45s",
+        "https://ice1.somafm.com/7soul-128-mp3",
+    ),
+    (
+        "Folk Forward",
+        "SomaFM • Indie Folk & Acoustic",
+        "https://ice1.somafm.com/folkfwd-128-mp3",
+    ),
+    (
+        "Groove Salad Classic",
+        "SomaFM • Classic Ambient Chill",
+        "https://ice1.somafm.com/gsclassic-128-mp3",
+    ),
+    (
+        "Illinois St. Lounge",
+        "SomaFM • Classic Exotica & Lounge",
+        "https://ice1.somafm.com/illstreet-128-mp3",
+    ),
+    (
+        "Suburbs of Goa",
+        "SomaFM • Desi-Influenced World Beats",
+        "https://ice1.somafm.com/suburbsofgoa-128-mp3",
+    ),
+    (
+        "Deep Space One",
+        "SomaFM • Deep Ambient Space",
+        "https://ice1.somafm.com/deepspaceone-128-mp3",
+    ),
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,6 +121,8 @@ unsafe extern "C" {
 /// Playback status exposed to the Radio widget UI.
 #[derive(Debug, Clone)]
 pub struct RadioStatus {
+    /// Currently selected station index in `DEFAULT_STATIONS`.
+    pub station_idx: usize,
     /// Currently selected station title.
     pub station_name: String,
     /// Station genre/description.
@@ -115,6 +152,7 @@ impl RadioPlayer {
             stop_flag: Arc::new(AtomicBool::new(true)),
             volume_pct: Arc::new(AtomicU32::new(80)),
             status: Arc::new(Mutex::new(RadioStatus {
+                station_idx: 0,
                 station_name: name.to_owned(),
                 station_desc: desc.to_owned(),
                 playing: false,
@@ -156,6 +194,7 @@ impl RadioPlayer {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| RadioStatus {
+                station_idx: 0,
                 station_name: "Radio".to_owned(),
                 station_desc: String::new(),
                 playing: false,
@@ -178,6 +217,7 @@ impl RadioPlayer {
         self.stop_flag.store(true, Ordering::Relaxed);
         let (name, desc, _) = DEFAULT_STATIONS[self.station_idx];
         if let Ok(mut st) = self.status.lock() {
+            st.station_idx = self.station_idx;
             st.station_name = name.to_owned();
             st.station_desc = desc.to_owned();
             st.playing = false;
@@ -210,10 +250,19 @@ impl RadioPlayer {
         }
     }
 
+    /// Selects a specific station by index and starts playing it immediately.
+    pub fn select_station(&mut self, idx: usize) {
+        self.stop();
+        self.station_idx = idx % DEFAULT_STATIONS.len();
+        self.update_station_meta();
+        self.play();
+    }
+
     /// Updates displayed station metadata when stopped.
     fn update_station_meta(&self) {
         let (name, desc, _) = DEFAULT_STATIONS[self.station_idx];
         if let Ok(mut st) = self.status.lock() {
+            st.station_idx = self.station_idx;
             st.station_name = name.to_owned();
             st.station_desc = desc.to_owned();
         }
@@ -227,6 +276,7 @@ impl RadioPlayer {
 
         let (name, desc, url) = DEFAULT_STATIONS[self.station_idx];
         if let Ok(mut st) = self.status.lock() {
+            st.station_idx = self.station_idx;
             st.station_name = name.to_owned();
             st.station_desc = desc.to_owned();
             st.playing = true;

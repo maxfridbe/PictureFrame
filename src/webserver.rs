@@ -544,8 +544,8 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                             },
                         },
                     );
-                    if feed.upcoming.len() > 6 {
-                        feed.upcoming.truncate(6);
+                    if feed.upcoming.len() > 30 {
+                        feed.upcoming.truncate(30);
                     }
                     save_feed(&photo_dir, &feed);
                     let _ = tx.send(WebEvent::UpdateEvents(feed.upcoming.clone()));
@@ -557,6 +557,45 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"Invalid event JSON"}"#,
+                ),
+            }
+        }
+        ("POST", "/api/events/update") => {
+            #[derive(Deserialize)]
+            struct UpdateEv {
+                index: usize,
+                when: String,
+                title: String,
+                #[serde(default)]
+                subtitle: String,
+                #[serde(default)]
+                badge: String,
+            }
+            match serde_json::from_slice::<UpdateEv>(&body) {
+                Ok(ev) if !ev.title.trim().is_empty() => {
+                    let mut feed = load_feed(&photo_dir);
+                    if ev.index < feed.upcoming.len() {
+                        feed.upcoming[ev.index] = UpcomingItem {
+                            when: ev.when.trim().to_owned(),
+                            title: ev.title.trim().to_owned(),
+                            subtitle: ev.subtitle.trim().to_owned(),
+                            badge: if ev.badge.trim().is_empty() {
+                                "calendar".to_owned()
+                            } else {
+                                ev.badge.trim().to_owned()
+                            },
+                        };
+                        save_feed(&photo_dir, &feed);
+                        let _ = tx.send(WebEvent::UpdateEvents(feed.upcoming.clone()));
+                    }
+                    let json = serde_json::to_string(&feed.upcoming).unwrap_or_else(|_| "[]".to_owned());
+                    send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+                }
+                _ => send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"Invalid update JSON"}"#,
                 ),
             }
         }
@@ -872,18 +911,41 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .field input { width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface2); color:var(--fg); font-size:15px; outline:none; }
   .field input:focus { border-color:var(--accent); }
   .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-  .badges { display:flex; gap:8px; }
-  .badgeBtn { flex:1; padding:9px; border:1px solid var(--border); border-radius:10px; background:var(--surface2); color:var(--fg); font-size:16px; cursor:pointer; }
+  .badges { display:grid; grid-template-columns:repeat(4,1fr); gap:7px; }
+  .badgeBtn { padding:8px 4px; border:1px solid var(--border); border-radius:10px; background:var(--surface2); color:var(--fg); font-size:12px; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:2px; }
+  .badgeBtn span { font-size:18px; }
   .badgeBtn.active { border-color:var(--accent); background:rgba(59,130,246,.22); }
   .btn { width:100%; padding:13px; border:0; border-radius:12px; background:var(--accent); color:#fff; font-size:15px; font-weight:600; cursor:pointer; margin-top:8px; }
   .btn:active { background:var(--accent2); }
   .btn.ghost { background:var(--surface2); border:1px solid var(--border); color:var(--fg); }
+  .btn.success { background:#059669; }
   .status { font-size:13px; margin-top:10px; min-height:18px; color:#7dd3fc; text-align:center; }
-  .ev { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px; background:var(--surface2); border:1px solid var(--border); border-radius:12px; margin-bottom:8px; }
+  .calHead { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  .calHead strong { font-size:16px; }
+  .calNav { display:flex; gap:6px; }
+  .calNav button { padding:6px 11px; border:1px solid var(--border); border-radius:8px; background:var(--surface2); color:var(--fg); font-size:13px; font-weight:600; cursor:pointer; }
+  .calDow { display:grid; grid-template-columns:repeat(7,1fr); text-align:center; font-size:11px; color:var(--muted); margin-bottom:6px; font-weight:600; }
+  .calGrid { display:grid; grid-template-columns:repeat(7,1fr); gap:4px; }
+  .calDay { position:relative; aspect-ratio:1/1; display:flex; flex-direction:column; align-items:center; justify-content:center; border-radius:10px; border:1px solid transparent; background:var(--surface2); color:var(--fg); font-size:13px; font-weight:600; cursor:pointer; }
+  .calDay.out { opacity:.32; }
+  .calDay.today { border-color:var(--accent); color:#93c5fd; }
+  .calDay.sel { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .calDot { width:5px; height:5px; border-radius:50%; background:#34d399; margin-top:2px; }
+  .calDay.sel .calDot { background:#fff; }
+  .quickRow { display:flex; gap:6px; margin-bottom:12px; flex-wrap:wrap; }
+  .quickBtn { padding:6px 10px; border:1px solid var(--border); border-radius:99px; background:var(--surface2); color:#cbd5e1; font-size:12px; font-weight:600; cursor:pointer; }
+  .quickBtn.active { border-color:var(--accent); background:rgba(59,130,246,.22); color:#fff; }
+  .editBanner { display:flex; align-items:center; justify-content:space-between; padding:8px 12px; border-radius:10px; background:rgba(245,158,11,.16); border:1px solid rgba(245,158,11,.45); color:#fde68a; font-size:13px; font-weight:600; margin-bottom:12px; }
+  .ev { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px; background:var(--surface2); border:1px solid var(--border); border-radius:14px; margin-bottom:8px; }
+  .ev-left { display:flex; align-items:flex-start; gap:10px; min-width:0; }
+  .ev-ico { font-size:22px; line-height:1.1; flex-shrink:0; }
   .ev-when { font-size:12px; color:#7dd3fc; font-weight:600; }
-  .ev-title { font-size:16px; font-weight:700; margin:2px 0; }
-  .ev-sub { font-size:12px; color:var(--muted); }
-  .delBtn { padding:7px 11px; border:0; border-radius:8px; background:rgba(220,38,38,.18); color:#fca5a5; font-size:12px; font-weight:600; cursor:pointer; }
+  .ev-title { font-size:16px; font-weight:700; margin:2px 0; word-break:break-word; }
+  .ev-sub { font-size:12px; color:var(--muted); word-break:break-word; }
+  .ev-actions { display:flex; gap:6px; flex-shrink:0; }
+  .editBtn { padding:7px 10px; border:0; border-radius:8px; background:rgba(59,130,246,.2); color:#93c5fd; font-size:12px; font-weight:600; cursor:pointer; }
+  .delBtn { padding:7px 10px; border:0; border-radius:8px; background:rgba(220,38,38,.18); color:#fca5a5; font-size:12px; font-weight:600; cursor:pointer; }
+  .emptyState { text-align:center; padding:22px 12px; color:var(--muted); font-size:13px; }
   .pinInput { font-size:26px !important; letter-spacing:6px; text-align:center; font-weight:700; }
 </style>
 </head>
@@ -948,40 +1010,73 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
     <div id="tabEvents" class="hidden">
       <div class="card">
+        <div class="calHead">
+          <strong id="calMonthLbl">Calendar</strong>
+          <div class="calNav">
+            <button onclick="shiftCal(-1)">&#8249;</button>
+            <button onclick="goToday()">Today</button>
+            <button onclick="shiftCal(1)">&#8250;</button>
+          </div>
+        </div>
+        <div class="calDow"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div>
+        <div id="calGrid" class="calGrid"></div>
+      </div>
+
+      <div class="card" id="evFormCard">
+        <div id="editBanner" class="editBanner hidden">
+          <span>Editing Event</span>
+          <button class="quickBtn" onclick="cancelEdit()">Cancel</button>
+        </div>
+        <div class="quickRow">
+          <button class="quickBtn" onclick="quickDate(0)">Today</button>
+          <button class="quickBtn" onclick="quickDate(1)">Tomorrow</button>
+          <button class="quickBtn" onclick="quickWeekend()">This Weekend</button>
+          <button id="allDayBtn" class="quickBtn" onclick="toggleAllDay()">All Day</button>
+        </div>
         <div class="field">
           <label>Event Title</label>
-          <input id="evTitle" placeholder="Family Dinner">
+          <input id="evTitle" placeholder="e.g. Grandma's Birthday, Family Dinner">
         </div>
         <div class="grid2">
           <div class="field">
             <label>Date</label>
             <input id="evDate" type="date">
           </div>
-          <div class="field">
+          <div class="field" id="timeField">
             <label>Time</label>
             <input id="evTime" type="time">
           </div>
         </div>
         <div class="field">
           <label>Location / Note</label>
-          <input id="evSub" placeholder="Optional details">
+          <input id="evSub" placeholder="Optional address or details">
         </div>
         <div class="field">
-          <label>Icon</label>
+          <label>Category Icon</label>
           <div class="badges">
-            <button class="badgeBtn active" data-b="calendar" onclick="pickBadge(this)">&#128197;</button>
-            <button class="badgeBtn" data-b="heart" onclick="pickBadge(this)">&#10084;&#65039;</button>
-            <button class="badgeBtn" data-b="star" onclick="pickBadge(this)">&#11088;</button>
-            <button class="badgeBtn" data-b="music" onclick="pickBadge(this)">&#127925;</button>
-            <button class="badgeBtn" data-b="film" onclick="pickBadge(this)">&#127916;</button>
+            <button class="badgeBtn active" data-b="calendar" onclick="pickBadge(this)"><span>&#128197;</span>Event</button>
+            <button class="badgeBtn" data-b="cake" onclick="pickBadge(this)"><span>&#127874;</span>Birthday</button>
+            <button class="badgeBtn" data-b="heart" onclick="pickBadge(this)"><span>&#10084;&#65039;</span>Family</button>
+            <button class="badgeBtn" data-b="dinner" onclick="pickBadge(this)"><span>&#127869;&#65039;</span>Dinner</button>
+            <button class="badgeBtn" data-b="plane" onclick="pickBadge(this)"><span>&#9992;&#65039;</span>Travel</button>
+            <button class="badgeBtn" data-b="music" onclick="pickBadge(this)"><span>&#127925;</span>Music</button>
+            <button class="badgeBtn" data-b="film" onclick="pickBadge(this)"><span>&#127916;</span>Movie</button>
+            <button class="badgeBtn" data-b="star" onclick="pickBadge(this)"><span>&#11088;</span>Special</button>
           </div>
         </div>
-        <button class="btn" onclick="addEvent()">Add Calendar Event</button>
+        <button id="evSubmitBtn" class="btn" onclick="saveEvent()">Add to Frame Calendar</button>
         <input id="icsIn" class="hidden" type="file" accept=".ics,text/calendar">
-        <button class="btn ghost" onclick="document.getElementById('icsIn').click()">Import .ics Calendar File</button>
+        <button class="btn ghost" onclick="document.getElementById('icsIn').click()">Import .ics Calendar Invite</button>
         <div id="evStatus" class="status"></div>
       </div>
-      <div id="evList"></div>
+
+      <div class="card">
+        <div class="calHead" style="margin-bottom:8px;">
+          <strong id="evListTitle">Upcoming Events</strong>
+          <button id="clearFilterBtn" class="quickBtn hidden" onclick="clearDayFilter()">Show All</button>
+        </div>
+        <div id="evList"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -1185,6 +1280,125 @@ async function uploadCropped() {
   }, 'image/jpeg', 0.90);
 }
 
+let cachedEvents = [];
+let editingIdx = -1;
+let allDay = false;
+let calCursor = new Date();
+let selectedDayKey = '';
+
+const BADGE_EMOJI = {
+  calendar: '\u{1F4C5}', cake: '\u{1F382}', heart: '\u2764\uFE0F',
+  dinner: '\u{1F37D}\uFE0F', plane: '\u2708\uFE0F', music: '\u{1F3B5}',
+  film: '\u{1F3AC}', star: '\u2B50'
+};
+
+function isoKey(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function quickDate(offsetDays) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const k = isoKey(d);
+  document.getElementById('evDate').value = k;
+  selectedDayKey = k;
+  calCursor = new Date(d.getFullYear(), d.getMonth(), 1);
+  renderCalendar();
+}
+
+function quickWeekend() {
+  const d = new Date();
+  const diff = (6 - d.getDay() + 7) % 7 || 7;
+  d.setDate(d.getDate() + diff);
+  const k = isoKey(d);
+  document.getElementById('evDate').value = k;
+  selectedDayKey = k;
+  calCursor = new Date(d.getFullYear(), d.getMonth(), 1);
+  renderCalendar();
+}
+
+function toggleAllDay() {
+  allDay = !allDay;
+  document.getElementById('allDayBtn').classList.toggle('active', allDay);
+  document.getElementById('timeField').style.opacity = allDay ? '0.35' : '1';
+  if (allDay) document.getElementById('evTime').value = '';
+}
+
+function shiftCal(delta) {
+  calCursor = new Date(calCursor.getFullYear(), calCursor.getMonth() + delta, 1);
+  renderCalendar();
+}
+
+function goToday() {
+  const now = new Date();
+  calCursor = new Date(now.getFullYear(), now.getMonth(), 1);
+  selectedDayKey = isoKey(now);
+  document.getElementById('evDate').value = selectedDayKey;
+  renderCalendar();
+  renderEvents(cachedEvents);
+}
+
+function clearDayFilter() {
+  selectedDayKey = '';
+  renderCalendar();
+  renderEvents(cachedEvents);
+}
+
+function eventMatchesDay(ev, d) {
+  const w = (ev.when || '').toLowerCase();
+  const monShort = d.toLocaleDateString('en-US', { month: 'short' }).toLowerCase();
+  const dayNum = String(d.getDate());
+  if (w.includes(monShort + ' ' + dayNum)) {
+    const re = new RegExp('\\b' + monShort + '\\s+' + dayNum + '\\b');
+    if (re.test(w)) return true;
+  }
+  const today = new Date();
+  if (isoKey(d) === isoKey(today) && w.startsWith('today')) return true;
+  const tmrw = new Date(); tmrw.setDate(tmrw.getDate() + 1);
+  if (isoKey(d) === isoKey(tmrw) && w.startsWith('tomorrow')) return true;
+  return false;
+}
+
+function renderCalendar() {
+  const y = calCursor.getFullYear(), m = calCursor.getMonth();
+  const label = new Date(y, m, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  document.getElementById('calMonthLbl').textContent = label;
+  const grid = document.getElementById('calGrid');
+  grid.innerHTML = '';
+  const firstDow = new Date(y, m, 1).getDay();
+  const daysInMonth = new Date(y, m + 1, 0).getDate();
+  const prevDays = new Date(y, m, 0).getDate();
+  const todayKey = isoKey(new Date());
+
+  for (let i = 0; i < 42; i++) {
+    let dayNum, d, out = false;
+    if (i < firstDow) {
+      dayNum = prevDays - firstDow + 1 + i;
+      d = new Date(y, m - 1, dayNum);
+      out = true;
+    } else if (i < firstDow + daysInMonth) {
+      dayNum = i - firstDow + 1;
+      d = new Date(y, m, dayNum);
+    } else {
+      dayNum = i - firstDow - daysInMonth + 1;
+      d = new Date(y, m + 1, dayNum);
+      out = true;
+    }
+    const k = isoKey(d);
+    const hasEv = cachedEvents.some(ev => eventMatchesDay(ev, d));
+    const cell = document.createElement('button');
+    cell.className = 'calDay' + (out ? ' out' : '') + (k === todayKey ? ' today' : '') + (k === selectedDayKey ? ' sel' : '');
+    cell.innerHTML = `<span>${dayNum}</span>${hasEv ? '<span class="calDot"></span>' : ''}`;
+    cell.onclick = () => {
+      selectedDayKey = (selectedDayKey === k) ? '' : k;
+      if (selectedDayKey) document.getElementById('evDate').value = selectedDayKey;
+      renderCalendar();
+      renderEvents(cachedEvents);
+    };
+    grid.appendChild(cell);
+  }
+}
+
 function formatWhen(dateStr, timeStr) {
   if (!dateStr && !timeStr) return 'Upcoming';
   let out = '';
@@ -1192,7 +1406,7 @@ function formatWhen(dateStr, timeStr) {
     const dt = new Date(dateStr + 'T12:00:00');
     out = dt.toLocaleDateString(undefined, { weekday:'short', month:'short', day:'numeric' });
   }
-  if (timeStr) {
+  if (timeStr && !allDay) {
     const [h, m] = timeStr.split(':').map(Number);
     const ap = h >= 12 ? 'pm' : 'am';
     const h12 = (h % 12) || 12;
@@ -1201,16 +1415,56 @@ function formatWhen(dateStr, timeStr) {
   return out;
 }
 
-async function addEvent() {
+function startEdit(idx) {
+  const ev = cachedEvents[idx];
+  if (!ev) return;
+  editingIdx = idx;
+  document.getElementById('evTitle').value = ev.title || '';
+  document.getElementById('evSub').value = ev.subtitle || '';
+  badge = ev.badge || 'calendar';
+  document.querySelectorAll('.badgeBtn').forEach(b => b.classList.toggle('active', b.dataset.b === badge));
+  document.getElementById('editBanner').classList.remove('hidden');
+  const btn = document.getElementById('evSubmitBtn');
+  btn.textContent = 'Save Changes';
+  btn.classList.add('success');
+  document.getElementById('evStatus').textContent = 'Current date/time: ' + (ev.when || 'Upcoming');
+  document.getElementById('evFormCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function cancelEdit() {
+  editingIdx = -1;
+  document.getElementById('evTitle').value = '';
+  document.getElementById('evSub').value = '';
+  document.getElementById('editBanner').classList.add('hidden');
+  const btn = document.getElementById('evSubmitBtn');
+  btn.textContent = 'Add to Frame Calendar';
+  btn.classList.remove('success');
+  document.getElementById('evStatus').textContent = '';
+}
+
+async function saveEvent() {
   const title = document.getElementById('evTitle').value.trim();
-  if (!title) return;
-  const when = formatWhen(document.getElementById('evDate').value, document.getElementById('evTime').value);
+  if (!title) {
+    document.getElementById('evStatus').textContent = 'Please enter an event title.';
+    return;
+  }
+  const dVal = document.getElementById('evDate').value;
+  const tVal = document.getElementById('evTime').value;
+  let when = formatWhen(dVal, tVal);
+  if (editingIdx >= 0 && !dVal && !tVal && cachedEvents[editingIdx]) {
+    when = cachedEvents[editingIdx].when;
+  }
   const subtitle = document.getElementById('evSub').value.trim();
-  const r = await signedFetch('POST', '/api/events', JSON.stringify({ when, title, subtitle, badge }), 'application/json');
+  let r;
+  if (editingIdx >= 0) {
+    r = await signedFetch('POST', '/api/events/update', JSON.stringify({ index: editingIdx, when, title, subtitle, badge }), 'application/json');
+  } else {
+    r = await signedFetch('POST', '/api/events', JSON.stringify({ when, title, subtitle, badge }), 'application/json');
+  }
   if (r.ok) {
-    document.getElementById('evTitle').value = '';
-    document.getElementById('evSub').value = '';
-    document.getElementById('evStatus').textContent = 'Added to frame!';
+    const wasEdit = editingIdx >= 0;
+    cancelEdit();
+    document.getElementById('evStatus').textContent = wasEdit ? 'Event updated on frame!' : 'Added to frame calendar!';
     renderEvents(await r.json());
   }
 }
@@ -1227,26 +1481,52 @@ document.getElementById('icsIn').addEventListener('change', async (e) => {
 async function loadEvents() {
   const r = await signedFetch('GET', '/api/events');
   if (!r.ok) return;
+  if (!document.getElementById('evDate').value) {
+    document.getElementById('evDate').value = isoKey(new Date());
+  }
   renderEvents(await r.json());
 }
 
 function renderEvents(list) {
+  cachedEvents = list || [];
+  renderCalendar();
   const el = document.getElementById('evList');
   el.innerHTML = '';
-  list.forEach((ev, idx) => {
+  const filterDate = selectedDayKey ? new Date(selectedDayKey + 'T12:00:00') : null;
+  document.getElementById('clearFilterBtn').classList.toggle('hidden', !filterDate);
+  document.getElementById('evListTitle').textContent = filterDate
+    ? filterDate.toLocaleDateString(undefined, { weekday:'short', month:'short', day:'numeric' })
+    : 'Upcoming Events (' + cachedEvents.length + ')';
+
+  let shown = 0;
+  cachedEvents.forEach((ev, idx) => {
+    if (filterDate && !eventMatchesDay(ev, filterDate)) return;
+    shown++;
+    const ico = BADGE_EMOJI[ev.badge] || '\u{1F4C5}';
     const row = document.createElement('div');
     row.className = 'ev';
-    row.innerHTML = `<div><div class="ev-when">${esc(ev.when)}</div><div class="ev-title">${esc(ev.title)}</div><div class="ev-sub">${esc(ev.subtitle)}</div></div>`;
-    const btn = document.createElement('button');
-    btn.className = 'delBtn'; btn.textContent = 'Delete';
-    btn.onclick = async () => {
-      btn.disabled = true; btn.textContent = '...';
+    row.innerHTML = `<div class="ev-left"><div class="ev-ico">${ico}</div><div><div class="ev-when">${esc(ev.when)}</div><div class="ev-title">${esc(ev.title)}</div><div class="ev-sub">${esc(ev.subtitle)}</div></div></div>`;
+    const acts = document.createElement('div');
+    acts.className = 'ev-actions';
+    const eBtn = document.createElement('button');
+    eBtn.className = 'editBtn'; eBtn.textContent = 'Edit';
+    eBtn.onclick = () => startEdit(idx);
+    const dBtn = document.createElement('button');
+    dBtn.className = 'delBtn'; dBtn.textContent = 'Delete';
+    dBtn.onclick = async () => {
+      dBtn.disabled = true; dBtn.textContent = '...';
       const r = await signedFetch('POST', '/api/events/delete', JSON.stringify({ index: idx }), 'application/json');
       if (r.ok) renderEvents(await r.json());
     };
-    row.appendChild(btn);
+    acts.appendChild(eBtn);
+    acts.appendChild(dBtn);
+    row.appendChild(acts);
     el.appendChild(row);
   });
+
+  if (shown === 0) {
+    el.innerHTML = `<div class="emptyState">${filterDate ? 'No events on this day yet — use the form above to add one!' : 'No upcoming events yet. Tap any day on the calendar to add one!'}</div>`;
+  }
 }
 
 function esc(s) { return (s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }

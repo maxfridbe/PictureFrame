@@ -363,6 +363,9 @@ impl FrameState {
                 WidgetAction::RadioNext => {
                     self.radio.next_station();
                 }
+                WidgetAction::RadioSelect(idx) => {
+                    self.radio.select_station(idx);
+                }
                 WidgetAction::RadioVolUp => {
                     self.radio.volume_up();
                 }
@@ -533,11 +536,26 @@ impl FrameState {
                     .lookup_zip_async(zip, std::sync::Arc::clone(&self.zip_result_slot));
             }
             UiAction::ApplyBootTheme(theme) => {
+                let device_name = format!("PictureFrame_{}", theme.label());
                 self.cfg.boot_theme = theme;
+                self.draft_cfg.boot_theme = theme;
+                self.cfg.quickshare_name = device_name.clone();
+                self.draft_cfg.quickshare_name = device_name;
                 self.cfg.save(config_dir);
+                self.mdns.set_slug(self.cfg.mdns_slug());
+                self.quickshare.update(
+                    self.cfg.quickshare_enabled,
+                    self.cfg.quickshare_auto_accept,
+                    &self.cfg.quickshare_name,
+                    &self.cfg.photo_dir,
+                );
                 apply_boot_theme_async(theme);
                 self.hud_toast = Some((
-                    format!("{}  Boot: {}", icons::THEME, theme.label()),
+                    format!(
+                        "{}  Family: {} (reboot for boot logo)",
+                        icons::THEME,
+                        theme.label()
+                    ),
                     Instant::now(),
                 ));
             }

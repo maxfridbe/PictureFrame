@@ -178,31 +178,129 @@ fn install_nerd_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Applies the selected boot splash and boot animation theme from `/sdcard/BootThemes/<slug>/`.
+/// Locates the 512-byte sector offset and sector count of `logo.bmp` inside a Rockchip `RSCE` image.
+///
+/// Works on both `resource` and `boot` partitions regardless of device eMMC layout.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn find_rsce_logo_sector(data: &[u8]) -> Option<(u64, u64)> {
+    const SEC: usize = 512;
+    let total_secs = data.len() / SEC;
+    for sec in 0..total_secs {
+        let base = sec * SEC;
+        if &data[base..base + 4] != b"RSCE" {
+            continue;
+        }
+        // Rockchip RSCE header:
+        // [0..4] "RSCE", [4..8] versions, [8] header_blks (1), [9] tbl_off_blks (1),
+        // [10] entry_blks (1), [11] pad, [12..16] entry_count (u32 LE)
+        let tbl_off_secs = data[base + 9] as usize;
+        let entry_secs = (data[base + 10] as usize).max(1);
+        let entry_count = u32::from_le_bytes([
+            data[base + 12],
+            data[base + 13],
+            data[base + 14],
+            data[base + 15],
+        ]) as usize;
+        if tbl_off_secs == 0 || entry_count == 0 || entry_count > 64 {
+            continue;
+        }
+        for i in 0..entry_count {
+            let ebase = base + (tbl_off_secs + i * entry_secs) * SEC;
+            if ebase + 268 > data.len() {
+                break;
+            }
+            if &data[ebase..ebase + 4] != b"ENTR" {
+                continue;
+            }
+            let name_bytes = &data[ebase + 4..ebase + 260];
+            let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            if &name_bytes[..nul] == b"logo.bmp" {
+                let rel_sec = u32::from_le_bytes([
+                    data[ebase + 260],
+                    data[ebase + 261],
+                    data[ebase + 262],
+                    data[ebase + 263],
+                ]) as u64;
+                let byte_size = u32::from_le_bytes([
+                    data[ebase + 264],
+                    data[ebase + 265],
+                    data[ebase + 266],
+                    data[ebase + 267],
+                ]) as u64;
+                let max_secs = byte_size.div_ceil(512);
+                return Some((sec as u64 + rel_sec, max_secs));
+            }
+        }
+    }
+    None
+}
+
+/// Applies the selected family boot theme (boot logo, boot animation, launcher branding, and name)
+/// from `/sdcard/BootThemes/<slug>/`, dynamically locating `logo.bmp` in `resource` and `boot`.
 #[cfg(target_os = "android")]
 fn apply_boot_theme_async(theme: BootTheme) {
     let slug = theme.slug();
+    let device_name = format!("PictureFrame_{}", theme.label());
     let _ = std::thread::Builder::new()
         .name("boot-theme-apply".to_owned())
         .spawn(move || {
+            let logo_path = format!("/sdcard/BootThemes/{slug}/logo_padded.bin");
+            let anim_path = format!("/sdcard/BootThemes/{slug}/bootanimation.zip");
+            let logo_len = std::fs::metadata(&logo_path).map(|m| m.len()).unwrap_or(0);
+            if logo_len == 0 || !std::path::Path::new(&anim_path).is_file() {
+                alog(&format!("Boot theme assets missing in /sdcard/BootThemes/{slug}/"));
+                return;
+            }
+            let logo_secs = logo_len.div_ceil(512);
+
+            // Dynamically locate and patch `logo.bmp` in both `resource` and `boot` partitions.
+            for part in ["/dev/block/by-name/resource", "/dev/block/by-name/boot"] {
+                let out = std::process::Command::new("/system/xbin/su")
+                    .args(["0", "dd", &format!("if={part}"), "bs=65536"])
+                    .output();
+                match out {
+                    Ok(o) if o.status.success() => {
+                        if let Some((seek_sec, max_secs)) = find_rsce_logo_sector(&o.stdout) {
+                            let count = logo_secs.min(max_secs.max(logo_secs));
+                            let dd_cmd = format!(
+                                "dd if=\"{logo_path}\" of=\"{part}\" bs=512 seek={seek_sec} count={count} conv=notrunc 2>/dev/null"
+                            );
+                            match std::process::Command::new("/system/xbin/su")
+                                .args(["0", "sh", "-c", &dd_cmd])
+                                .status()
+                            {
+                                Ok(s) if s.success() => alog(&format!(
+                                    "Patched {part} logo.bmp at sector {seek_sec} ({count} sectors) -> {slug}"
+                                )),
+                                Ok(s) => alog(&format!("Patching {part} exited with {s}")),
+                                Err(e) => alog(&format!("Patching {part} failed: {e}")),
+                            }
+                        } else {
+                            alog(&format!("No RSCE logo.bmp entry found in {part}; skipping"));
+                        }
+                    }
+                    Ok(o) => alog(&format!("Reading {part} failed: status={}", o.status)),
+                    Err(e) => alog(&format!("Reading {part} failed: {e}")),
+                }
+            }
+
+            // Update boot animation, launcher active_theme.txt, and device_name.txt.
             let cmd = format!(
                 "set -e; \
-                DIR=/sdcard/BootThemes/{slug}; \
-                [ -f \"$DIR/logo_padded.bin\" ] && [ -f \"$DIR/bootanimation.zip\" ]; \
-                dd if=\"$DIR/logo_padded.bin\" of=/dev/block/by-name/resource bs=512 seek=217 count=12151 2>/dev/null; \
-                dd if=\"$DIR/logo_padded.bin\" of=/dev/block/by-name/boot bs=512 seek=47293 count=12151 2>/dev/null; \
                 mount -o rw,remount /system; \
-                cp \"$DIR/bootanimation.zip\" /system/media/bootanimation.zip; \
+                cp \"{anim_path}\" /system/media/bootanimation.zip; \
                 chmod 644 /system/media/bootanimation.zip; \
                 chown 0:0 /system/media/bootanimation.zip; \
                 echo {slug} > /sdcard/BootThemes/active_theme.txt; \
+                echo {device_name} > /sdcard/BootThemes/device_name.txt; \
                 sync"
             );
             match std::process::Command::new("/system/xbin/su")
                 .args(["0", "sh", "-c", &cmd])
                 .status()
             {
-                Ok(s) if s.success() => alog(&format!("Applied boot theme: {slug}")),
+                Ok(s) if s.success() => alog(&format!("Applied full family theme: {slug} ({device_name})")),
                 Ok(s) => alog(&format!("Boot theme apply exited with {s}")),
                 Err(e) => alog(&format!("Boot theme apply failed: {e}")),
             }
@@ -600,4 +698,37 @@ pub fn android_main(app: AndroidApp) {
         let _ = egl.destroy_surface(display, s);
     }
     std::process::exit(0);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rsce_tests {
+    use super::find_rsce_logo_sector;
+
+    #[test]
+    fn finds_logo_bmp_sector_in_rockchip_rsce() {
+        // Synthetic image with RSCE at sector 2, 2 entries: dtb + logo.bmp at rel_sec=217.
+        let mut img = vec![0u8; 512 * 6];
+        let base = 2 * 512;
+        img[base..base + 4].copy_from_slice(b"RSCE");
+        img[base + 8] = 1; // header_blks
+        img[base + 9] = 1; // tbl_off_blks
+        img[base + 10] = 1; // entry_blks
+        img[base + 12..base + 16].copy_from_slice(&2u32.to_le_bytes());
+
+        // Entry 0: rk-kernel.dtb
+        let e0 = base + 512;
+        img[e0..e0 + 4].copy_from_slice(b"ENTR");
+        img[e0 + 4..e0 + 17].copy_from_slice(b"rk-kernel.dtb");
+        img[e0 + 260..e0 + 264].copy_from_slice(&4u32.to_le_bytes());
+        img[e0 + 264..e0 + 268].copy_from_slice(&108855u32.to_le_bytes());
+
+        // Entry 1: logo.bmp
+        let e1 = base + 1024;
+        img[e1..e1 + 4].copy_from_slice(b"ENTR");
+        img[e1 + 4..e1 + 12].copy_from_slice(b"logo.bmp");
+        img[e1 + 260..e1 + 264].copy_from_slice(&217u32.to_le_bytes());
+        img[e1 + 264..e1 + 268].copy_from_slice(&6220854u32.to_le_bytes());
+
+        assert_eq!(find_rsce_logo_sector(&img), Some((2 + 217, 12151)));
+    }
 }
