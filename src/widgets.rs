@@ -2016,7 +2016,9 @@ impl WidgetState {
                             .rounding(Rounding::same(18.0))
                             .inner_margin(Margin::same(20.0))
                             .show(ui, |ui| {
-                                ui.set_width(1140.0);
+                                let popup_w =
+                                    1140.0_f32.min((screen.width() - 64.0).max(520.0));
+                                ui.set_width(popup_w);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
@@ -2048,7 +2050,7 @@ impl WidgetState {
                                     } else {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 10.0;
-                                            let col_w = ((1140.0_f32 - 60.0) / 7.0).floor();
+                                            let col_w = ((popup_w - 60.0) / 7.0).floor().max(64.0);
                                             for bar in &days {
                                                 Frame::none()
                                                     .fill(Color32::from_rgba_unmultiplied(

@@ -149,7 +149,7 @@ extract_native_libs = true
 theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen"
 
 [package.metadata.android.application.activity]
-orientation = "sensorLandscape"
+orientation = "fullUser"
 config_changes = "orientation|keyboardHidden|screenSize|smallestScreenSize|density|keyboard|navigation|screenLayout|uiMode"
 
 [package.metadata.android.signing.release]
