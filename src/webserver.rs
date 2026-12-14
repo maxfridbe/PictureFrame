@@ -60,6 +60,8 @@ pub enum WebEvent {
     RemoveGDriveUrl(usize),
     /// User clicked Test & Sync Now for Google Drive from the Web Portal.
     TriggerGDriveSync,
+    /// A Text or PDF document was shared via the Web Portal.
+    ShowDocument(crate::docs::SharedDoc),
 }
 
 /// Shared runtime configuration and auth state for the web server.
@@ -491,6 +493,31 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                 } else {
                     let resp = format!(r#"{{"ok":true,"imported":{added}}}"#);
                     send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                }
+                return;
+            }
+            if crate::docs::is_pdf_bytes(payload) || content_type.contains("text/plain") {
+                let kind = if crate::docs::is_pdf_bytes(payload) {
+                    crate::docs::DocKind::Pdf
+                } else {
+                    crate::docs::DocKind::Text
+                };
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let fname = if kind == crate::docs::DocKind::Pdf {
+                    format!("Shared_{ts}.pdf")
+                } else {
+                    format!("Note_{ts}.txt")
+                };
+                if let Ok(doc) = crate::docs::save_doc_bytes(&photo_dir, &fname, payload, kind) {
+                    let _ = tx.send(WebEvent::ShowDocument(doc));
+                }
+                if path_clean == "/api/share" {
+                    send_redirect(&mut stream, "/?shared=1");
+                } else {
+                    send_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
                 }
                 return;
             }

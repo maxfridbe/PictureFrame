@@ -10,6 +10,8 @@ pub const APP_VERSION: &str = env!("PF_VERSION");
 mod calendar_dates;
 mod calendar_ui;
 mod config;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod docs;
 mod frame_loop;
 mod frame_pre;
 mod frame_state;

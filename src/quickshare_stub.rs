@@ -64,6 +64,13 @@ pub enum QuickShareEvent {
         /// Sender device name.
         sender_name: String,
     },
+    /// A Text or PDF document was received.
+    DocumentReceived {
+        /// Imported document descriptor.
+        doc: crate::docs::SharedDoc,
+        /// Sender device name.
+        sender_name: String,
+    },
 }
 
 /// No-op Quick Share receiver for the browser target.

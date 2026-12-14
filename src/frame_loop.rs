@@ -380,7 +380,15 @@ impl FrameState {
                     self.cfg.save(config_dir);
                 }
                 WidgetAction::DisableWidget(ref key) => {
-                    let disabled = match key.as_str() {
+                    if key.starts_with("doc_") {
+                        if self.widget_state.remove_shared_doc(key) {
+                            self.cfg.widget_positions.remove(key);
+                            self.draft_cfg = self.cfg.clone();
+                            self.cfg.save(config_dir);
+                            self.hud_toast = Some(("Document deleted".to_owned(), Instant::now()));
+                        }
+                    } else {
+                        let disabled = match key.as_str() {
                         "clock" => {
                             self.cfg.widgets.clock = false;
                             true
@@ -439,6 +447,7 @@ impl FrameState {
                             "Widget disabled (re-enable in Settings)".to_owned(),
                             Instant::now(),
                         ));
+                    }
                     }
                 }
                 WidgetAction::DenyPair => {

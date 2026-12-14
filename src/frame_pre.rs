@@ -95,6 +95,11 @@ impl FrameState {
                 webserver::WebEvent::TriggerGDriveSync => {
                     self.gdrive.trigger_now();
                 }
+                webserver::WebEvent::ShowDocument(doc) => {
+                    let title = doc.title.clone();
+                    self.widget_state.add_and_open_doc(doc);
+                    self.hud_toast = Some((format!("Opened {title}"), Instant::now()));
+                }
             }
         }
 
@@ -177,6 +182,16 @@ impl FrameState {
                         format!("Calendar +{added} event(s)")
                     } else {
                         format!("Calendar from {sender_name} (+{added})")
+                    };
+                    self.hud_toast = Some((toast, Instant::now()));
+                }
+                quickshare::QuickShareEvent::DocumentReceived { doc, sender_name } => {
+                    let title = doc.title.clone();
+                    self.widget_state.add_and_open_doc(doc);
+                    let toast = if sender_name.is_empty() {
+                        format!("Document received: {title}")
+                    } else {
+                        format!("{title} from {sender_name}")
                     };
                     self.hud_toast = Some((toast, Instant::now()));
                 }

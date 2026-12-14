@@ -61,6 +61,11 @@ pub enum QuickShareEvent {
         events: Vec<UpcomingItem>,
         sender_name: String,
     },
+    /// A Text or PDF document was received and should pop up + pin a collapsed icon widget.
+    DocumentReceived {
+        doc: crate::docs::SharedDoc,
+        sender_name: String,
+    },
 }
 
 /// One queued file waiting to be converted/imported by the serial worker.
@@ -623,6 +628,40 @@ fn process_single_file(
                 events,
                 sender_name: sender_name.clone(),
             });
+        }
+        return;
+    }
+
+    // Check for Text (.txt/.md/...) or PDF (.pdf) shared documents.
+    if let Some(doc_kind) = crate::docs::classify_file(&full_path) {
+        let total = queue.live_total(initial_total);
+        set_conv(
+            conv_slot,
+            sender_name,
+            fname,
+            if doc_kind == crate::docs::DocKind::Pdf {
+                "Opening PDF document..."
+            } else {
+                "Opening text document..."
+            },
+            0.7,
+            idx,
+            total,
+        );
+        match crate::docs::import_doc_file(&full_path, &base_dir_str, doc_kind) {
+            Ok(doc) => {
+                log::info!(
+                    "Quick Share from {sender_name} imported document {} ({doc_kind:?})",
+                    doc.title
+                );
+                let _ = event_tx.send(QuickShareEvent::DocumentReceived {
+                    doc,
+                    sender_name: sender_name.clone(),
+                });
+            }
+            Err(err) => {
+                log::warn!("Quick Share document import failed for {fname}: {err}");
+            }
         }
         return;
     }

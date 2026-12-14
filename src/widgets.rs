@@ -418,6 +418,145 @@ pub fn draw_styled_clock(
         });
 }
 
+/// Interactive fullscreen overlay state for viewing a shared Text or PDF document.
+struct DocViewerState {
+    open_doc: Option<crate::docs::SharedDoc>,
+    text_content: String,
+    text_font_size: f32,
+    pdf_page: usize,
+    pdf_page_count: usize,
+    pdf_zoom: f32,
+    pdf_pan: Vec2,
+    pdf_tex: Option<egui::TextureHandle>,
+    pdf_loading: bool,
+    pdf_error: Option<String>,
+    pdf_drag_accum_x: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_slot: std::sync::Arc<std::sync::Mutex<Option<Result<crate::docs::RenderedPdfPage, String>>>>,
+}
+
+impl Default for DocViewerState {
+    fn default() -> Self {
+        Self {
+            open_doc: None,
+            text_content: String::new(),
+            text_font_size: 22.0,
+            pdf_page: 0,
+            pdf_page_count: 1,
+            pdf_zoom: 1.0,
+            pdf_pan: Vec2::ZERO,
+            pdf_tex: None,
+            pdf_loading: false,
+            pdf_error: None,
+            pdf_drag_accum_x: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl DocViewerState {
+    fn is_open(&self) -> bool {
+        self.open_doc.is_some()
+    }
+
+    #[allow(dead_code)]
+    fn is_pdf_open(&self) -> bool {
+        self.open_doc
+            .as_ref()
+            .is_some_and(|d| d.kind == crate::docs::DocKind::Pdf)
+    }
+
+    fn open(&mut self, doc: crate::docs::SharedDoc) {
+        self.pdf_tex = None;
+        self.pdf_error = None;
+        self.pdf_page = 0;
+        self.pdf_page_count = 1;
+        self.pdf_zoom = 1.0;
+        self.pdf_pan = Vec2::ZERO;
+        self.pdf_drag_accum_x = 0.0;
+        match doc.kind {
+            crate::docs::DocKind::Text => {
+                self.text_content = crate::docs::read_text_preview(&doc.path);
+                self.pdf_loading = false;
+            }
+            crate::docs::DocKind::Pdf => {
+                self.text_content.clear();
+                self.request_pdf_page(&doc.path, 0);
+            }
+        }
+        self.open_doc = Some(doc);
+    }
+
+    fn close(&mut self) {
+        self.open_doc = None;
+        self.pdf_tex = None;
+        self.pdf_loading = false;
+    }
+
+    #[cfg(target_os = "android")]
+    fn apply_pinch(&mut self, factor: f32) {
+        if self.is_pdf_open() {
+            self.pdf_zoom = (self.pdf_zoom * factor).clamp(1.0, 3.5);
+            if self.pdf_zoom <= 1.02 {
+                self.pdf_pan = Vec2::ZERO;
+            }
+        }
+    }
+
+    fn request_pdf_page(&mut self, path: &Path, page: usize) {
+        self.pdf_loading = true;
+        self.pdf_error = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(mut g) = self.pdf_slot.lock() {
+                *g = None;
+            }
+            crate::docs::render_pdf_page_async(
+                path.to_path_buf(),
+                page,
+                1600.0,
+                std::sync::Arc::clone(&self.pdf_slot),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, page);
+            self.pdf_loading = false;
+            self.pdf_error = Some("PDF rendering is available on Android / Linux".to_owned());
+        }
+    }
+
+    fn poll_pdf(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut g) = self.pdf_slot.lock()
+            && let Some(res) = g.take()
+        {
+            self.pdf_loading = false;
+            match res {
+                Ok(rendered) => {
+                    self.pdf_page = rendered.page_index;
+                    self.pdf_page_count = rendered.page_count.max(1);
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [rendered.width, rendered.height],
+                        &rendered.rgba,
+                    );
+                    self.pdf_tex = Some(ctx.load_texture(
+                        "shared_pdf_page",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                Err(err) => {
+                    self.pdf_error = Some(err);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+}
+
 /// Holds hot-reloaded widget feed, countdown timer, system metrics, and touch-proximity fades.
 pub struct WidgetState {
     feed: WidgetFeed,
@@ -461,6 +600,10 @@ pub struct WidgetState {
     calendar_modal: CalendarModalState,
     /// Whether the scrollable internet radio station picker modal is open.
     radio_picker_open: bool,
+    /// Persisted shared Text and PDF documents pinned as collapsed icon widgets.
+    shared_docs: Vec<crate::docs::SharedDoc>,
+    /// Fullscreen interactive viewer overlay for an opened Text or PDF document.
+    doc_viewer: DocViewerState,
 }
 
 impl WidgetState {
@@ -499,6 +642,8 @@ impl WidgetState {
             alarm_flash_t0: Instant::now(),
             calendar_modal: CalendarModalState::default(),
             radio_picker_open: false,
+            shared_docs: crate::docs::load_shared_docs(photo_dir),
+            doc_viewer: DocViewerState::default(),
         };
         state.poll_if_due();
         state
@@ -509,17 +654,48 @@ impl WidgetState {
         self.timer.is_finished()
     }
 
-    /// Returns whether the fullscreen GOES East satellite inspector is currently open.
-    /// Only the Android multi-touch pinch path uses this.
+    /// Returns whether the fullscreen GOES East satellite inspector or PDF viewer is open (for 2-finger pinch).
     #[cfg(target_os = "android")]
     pub fn is_goes_inspector_open(&self) -> bool {
-        self.goes_inspector.open
+        self.goes_inspector.open || self.doc_viewer.is_pdf_open()
     }
 
-    /// Applies a 2-finger pinch zoom factor to the fullscreen GOES East inspector.
+    /// Applies a 2-finger pinch zoom factor to the fullscreen GOES East inspector or PDF viewer.
     #[cfg(target_os = "android")]
     pub fn apply_goes_pinch(&mut self, factor: f32) {
-        self.goes_inspector.apply_pinch(factor);
+        if self.doc_viewer.is_pdf_open() {
+            self.doc_viewer.apply_pinch(factor);
+        } else {
+            self.goes_inspector.apply_pinch(factor);
+        }
+    }
+
+    /// Adds a newly shared Text/PDF document as a collapsed icon widget and immediately opens its overlay.
+    pub fn add_and_open_doc(&mut self, doc: crate::docs::SharedDoc) {
+        if let Some(existing) = self.shared_docs.iter_mut().find(|d| d.id == doc.id) {
+            *existing = doc.clone();
+        } else {
+            self.shared_docs.push(doc.clone());
+        }
+        self.doc_viewer.open(doc);
+    }
+
+    /// Permanently removes a shared document widget and deletes its file from disk.
+    pub fn remove_shared_doc(&mut self, key: &str) -> bool {
+        if let Some(pos) = self.shared_docs.iter().position(|d| d.id == key) {
+            let removed = self.shared_docs.remove(pos);
+            crate::docs::delete_doc_file(&removed.path);
+            if self
+                .doc_viewer
+                .open_doc
+                .as_ref()
+                .is_some_and(|d| d.id == key)
+            {
+                self.doc_viewer.close();
+            }
+            return true;
+        }
+        false
     }
 
     /// Returns whether a fullscreen or foreground modal is open (suppresses slideshow swipe/hold).
@@ -527,6 +703,7 @@ impl WidgetState {
         self.goes_inspector.open
             || self.calendar_modal.open
             || self.radio_picker_open
+            || self.doc_viewer.is_open()
             || self.forecast_until.is_some()
             || self.timer.is_finished()
             || has_pending_pair
@@ -1770,6 +1947,57 @@ impl WidgetState {
             self.draw_corner_qr(ctx, url);
         }
 
+        // 4b2. Collapsed Icon-Only Widgets for Shared Text & PDF Documents (tap to open, hold-drag to move/trash)
+        if !self.shared_docs.is_empty() {
+            let mut open_doc_req: Option<crate::docs::SharedDoc> = None;
+            let docs_snapshot = self.shared_docs.clone();
+            for (i, doc) in docs_snapshot.iter().enumerate() {
+                let default_pos = Pos2::new(LEFT_MARGIN + (i as f32) * 74.0, (h - 210.0).max(200.0));
+                let pos = widget_positions
+                    .get(&doc.id)
+                    .map(|p| Pos2::new(p[0], p[1]))
+                    .unwrap_or(default_pos);
+                let dragging = self.drag_active_key.as_deref() == Some(doc.id.as_str());
+                let is_pdf = doc.kind == crate::docs::DocKind::Pdf;
+                let accent = if is_pdf {
+                    Color32::from_rgb(239, 68, 68)
+                } else {
+                    Color32::from_rgb(56, 189, 248)
+                };
+                let resp = egui::Area::new(egui::Id::new(format!("w_{}", doc.id)))
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        let fill = if dragging {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 235)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 185)
+                        };
+                        let stroke = if dragging {
+                            Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248))
+                        } else {
+                            Stroke::new(1.0_f32, accent.linear_multiply(0.7))
+                        };
+                        Frame::none()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .rounding(Rounding::same(14.0))
+                            .inner_margin(Margin::same(8.0))
+                            .show(ui, |ui| {
+                                let (rect, click_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                                draw_doc_badge_icon(ui.painter(), rect, is_pdf, accent);
+                                if click_resp.clicked() && !dragging {
+                                    open_doc_req = Some(doc.clone());
+                                }
+                            });
+                    });
+                self.drag_rects.insert(doc.id.clone(), resp.response.rect);
+            }
+            if let Some(doc) = open_doc_req {
+                self.doc_viewer.open(doc);
+            }
+        }
+
         // 4c. 20-Second 7-Day NWS Forecast Popup — 7 vertical bars with Day (top) & Night (bottom)
         if let Some(until) = self.forecast_until {
             let now = Instant::now();
@@ -1921,6 +2149,11 @@ impl WidgetState {
             && let Some(picked_idx) = self.draw_radio_picker(ctx, screen, radio)
         {
             action = WidgetAction::RadioSelect(picked_idx);
+        }
+
+        // 4g. Fullscreen Shared Document (Text / PDF) Viewer Overlay
+        if self.doc_viewer.is_open() {
+            self.draw_doc_viewer(ctx, screen);
         }
 
         // 4d. Full-Screen Flashing Timer Alarm Overlay (tap anywhere to clear audio + flash)
@@ -2111,18 +2344,31 @@ impl WidgetState {
         } else {
             Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 220))
         };
-        let label = if hovering {
-            format!("{}  Release to disable", icons::TRASH)
-        } else {
-            format!("{}  Drop here to disable", icons::TRASH)
+        let is_doc = self
+            .drag_active_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("doc_"));
+        let label = match (hovering, is_doc) {
+            (true, true) => "Release to delete",
+            (false, true) => "Drop here to delete",
+            (true, false) => "Release to disable",
+            (false, false) => "Drop here to disable",
         };
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("widget_trash_drop_zone"),
         ));
         painter.rect(draw_rect, Rounding::same(20.0), fill, stroke);
+        // Crisp custom vector trashcan icon on the left side of the drop zone.
+        let icon_center = Pos2::new(draw_rect.left() + 34.0, draw_rect.center().y);
+        let icon_color = if hovering {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(248, 113, 113)
+        };
+        draw_vector_trash_icon(&painter, icon_center, 15.0, icon_color);
         painter.text(
-            draw_rect.center(),
+            Pos2::new(draw_rect.center().x + 14.0, draw_rect.center().y),
             Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(if hovering { 19.0 } else { 17.0 }),
@@ -2218,6 +2464,240 @@ impl WidgetState {
             });
         if toggled {
             self.qr_expanded = !self.qr_expanded;
+        }
+    }
+
+    /// Renders the fullscreen Text / PDF document viewer overlay (page swipe, zoom, pan, scroll).
+    fn draw_doc_viewer(&mut self, ctx: &egui::Context, screen: Rect) {
+        self.doc_viewer.poll_pdf(ctx);
+        let Some(doc) = self.doc_viewer.open_doc.clone() else {
+            return;
+        };
+        let mut close_now = false;
+
+        // Dimmed backdrop; tapping outside dismisses.
+        egui::Area::new(egui::Id::new("w_doc_viewer_scrim"))
+            .fixed_pos(Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(4, 6, 14, 210));
+                if resp.clicked() {
+                    close_now = true;
+                }
+            });
+
+        let panel_w = (screen.width() * 0.88).clamp(480.0, 1680.0);
+        let panel_h = (screen.height() * 0.88).clamp(380.0, 960.0);
+        egui::Area::new(egui::Id::new("w_doc_viewer_card"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(15, 18, 28, 248))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 80),
+                    ))
+                    .rounding(Rounding::same(18.0))
+                    .inner_margin(Margin::same(18.0))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w);
+                        ui.set_height(panel_h);
+
+                        // Top toolbar
+                        ui.horizontal(|ui| {
+                            let tag = if doc.kind == crate::docs::DocKind::Pdf {
+                                "PDF"
+                            } else {
+                                "TEXT"
+                            };
+                            ui.label(
+                                RichText::new(format!("[{tag}]  {}", doc.title))
+                                    .size(20.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if glass_pill(ui, "Close", 15.0) {
+                                        close_now = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    if doc.kind == crate::docs::DocKind::Pdf {
+                                        if glass_pill(ui, "+", 16.0) {
+                                            self.doc_viewer.pdf_zoom =
+                                                (self.doc_viewer.pdf_zoom + 0.35).min(3.5);
+                                        }
+                                        if glass_pill(
+                                            ui,
+                                            &format!("{}%", (self.doc_viewer.pdf_zoom * 100.0).round() as i32),
+                                            13.0,
+                                        ) {
+                                            self.doc_viewer.pdf_zoom = 1.0;
+                                            self.doc_viewer.pdf_pan = Vec2::ZERO;
+                                        }
+                                        if glass_pill(ui, "−", 16.0) {
+                                            self.doc_viewer.pdf_zoom =
+                                                (self.doc_viewer.pdf_zoom - 0.35).max(1.0);
+                                            if self.doc_viewer.pdf_zoom <= 1.02 {
+                                                self.doc_viewer.pdf_pan = Vec2::ZERO;
+                                            }
+                                        }
+                                        ui.add_space(10.0);
+                                        if glass_pill(ui, "Next ▶", 14.0)
+                                            && self.doc_viewer.pdf_page + 1
+                                                < self.doc_viewer.pdf_page_count
+                                        {
+                                            let next = self.doc_viewer.pdf_page + 1;
+                                            self.doc_viewer.pdf_zoom = 1.0;
+                                            self.doc_viewer.pdf_pan = Vec2::ZERO;
+                                            self.doc_viewer.request_pdf_page(&doc.path, next);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Page {} / {}",
+                                                self.doc_viewer.pdf_page + 1,
+                                                self.doc_viewer.pdf_page_count
+                                            ))
+                                            .size(14.0)
+                                            .color(Color32::from_rgb(203, 213, 225)),
+                                        );
+                                        if glass_pill(ui, "◀ Prev", 14.0)
+                                            && self.doc_viewer.pdf_page > 0
+                                        {
+                                            let prev = self.doc_viewer.pdf_page - 1;
+                                            self.doc_viewer.pdf_zoom = 1.0;
+                                            self.doc_viewer.pdf_pan = Vec2::ZERO;
+                                            self.doc_viewer.request_pdf_page(&doc.path, prev);
+                                        }
+                                    } else {
+                                        if glass_pill(ui, "A+", 15.0) {
+                                            self.doc_viewer.text_font_size =
+                                                (self.doc_viewer.text_font_size + 3.0).min(44.0);
+                                        }
+                                        if glass_pill(ui, "A−", 15.0) {
+                                            self.doc_viewer.text_font_size =
+                                                (self.doc_viewer.text_font_size - 3.0).max(14.0);
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+
+                        let body_h = (panel_h - 68.0).max(200.0);
+                        match doc.kind {
+                            crate::docs::DocKind::Text => {
+                                Frame::none()
+                                    .fill(Color32::from_rgba_unmultiplied(10, 13, 22, 230))
+                                    .rounding(Rounding::same(12.0))
+                                    .inner_margin(Margin::same(18.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .max_height(body_h - 36.0)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&self.doc_viewer.text_content)
+                                                            .size(self.doc_viewer.text_font_size)
+                                                            .color(Color32::from_rgb(241, 245, 249)),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+                            }
+                            crate::docs::DocKind::Pdf => {
+                                let (view_rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(panel_w - 36.0, body_h),
+                                    Sense::click_and_drag(),
+                                );
+                                ui.painter().rect_filled(
+                                    view_rect,
+                                    Rounding::same(12.0),
+                                    Color32::from_rgb(24, 27, 36),
+                                );
+
+                                // Swipe left/right to flip pages at 1x zoom; drag to pan when zoomed in.
+                                if resp.dragged() {
+                                    let delta = resp.drag_delta();
+                                    if self.doc_viewer.pdf_zoom > 1.05 {
+                                        self.doc_viewer.pdf_pan += delta;
+                                    } else {
+                                        self.doc_viewer.pdf_drag_accum_x += delta.x;
+                                    }
+                                }
+                                if resp.drag_stopped() {
+                                    let dx = self.doc_viewer.pdf_drag_accum_x;
+                                    self.doc_viewer.pdf_drag_accum_x = 0.0;
+                                    if self.doc_viewer.pdf_zoom <= 1.05 {
+                                        if dx < -70.0
+                                            && self.doc_viewer.pdf_page + 1
+                                                < self.doc_viewer.pdf_page_count
+                                        {
+                                            let next = self.doc_viewer.pdf_page + 1;
+                                            self.doc_viewer.request_pdf_page(&doc.path, next);
+                                        } else if dx > 70.0 && self.doc_viewer.pdf_page > 0 {
+                                            let prev = self.doc_viewer.pdf_page - 1;
+                                            self.doc_viewer.request_pdf_page(&doc.path, prev);
+                                        }
+                                    }
+                                }
+
+                                if let Some(ref err) = self.doc_viewer.pdf_error {
+                                    ui.painter().text(
+                                        view_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        format!("PDF error: {err}"),
+                                        egui::FontId::proportional(18.0),
+                                        Color32::from_rgb(252, 165, 165),
+                                    );
+                                } else if let Some(tex) = self.doc_viewer.pdf_tex.as_ref() {
+                                    let [tw, th] = tex.size();
+                                    let aspect = (tw as f32 / th.max(1) as f32).max(0.1);
+                                    let fit_h = view_rect.height().min(view_rect.width() / aspect);
+                                    let fit_w = fit_h * aspect;
+                                    let draw_size =
+                                        Vec2::new(fit_w, fit_h) * self.doc_viewer.pdf_zoom;
+                                    let max_pan_x =
+                                        ((draw_size.x - view_rect.width()) * 0.5).max(0.0);
+                                    let max_pan_y =
+                                        ((draw_size.y - view_rect.height()) * 0.5).max(0.0);
+                                    self.doc_viewer.pdf_pan.x =
+                                        self.doc_viewer.pdf_pan.x.clamp(-max_pan_x, max_pan_x);
+                                    self.doc_viewer.pdf_pan.y =
+                                        self.doc_viewer.pdf_pan.y.clamp(-max_pan_y, max_pan_y);
+                                    let img_rect = Rect::from_center_size(
+                                        view_rect.center() + self.doc_viewer.pdf_pan,
+                                        draw_size,
+                                    );
+                                    let clipped = ui.painter().with_clip_rect(view_rect);
+                                    clipped.image(
+                                        tex.id(),
+                                        img_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else if self.doc_viewer.pdf_loading {
+                                    ui.painter().text(
+                                        view_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "Rendering PDF page...",
+                                        egui::FontId::proportional(20.0),
+                                        Color32::from_rgb(148, 163, 184),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if close_now {
+            self.doc_viewer.close();
         }
     }
 
@@ -2828,6 +3308,78 @@ fn glass_card_outlined(fill: Color32, dragging: bool) -> Frame {
         .stroke(stroke)
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(14.0, 10.0))
+}
+
+/// Draws a crisp vector document icon (PDF or Text note) inside a collapsed widget badge.
+fn draw_doc_badge_icon(p: &egui::Painter, rect: Rect, is_pdf: bool, accent: Color32) {
+    let c = rect.center();
+    let page = Rect::from_center_size(c, Vec2::new(30.0, 36.0));
+    p.rect_filled(page, Rounding::same(4.0), Color32::from_rgb(241, 245, 249));
+    let fold = [
+        Pos2::new(page.right() - 9.0, page.top()),
+        Pos2::new(page.right(), page.top() + 9.0),
+        Pos2::new(page.right() - 9.0, page.top() + 9.0),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        fold.to_vec(),
+        accent,
+        Stroke::NONE,
+    ));
+    if is_pdf {
+        let band = Rect::from_min_max(
+            Pos2::new(page.left() + 2.0, c.y - 2.0),
+            Pos2::new(page.right() - 2.0, c.y + 11.0),
+        );
+        p.rect_filled(band, Rounding::same(2.0), accent);
+        p.text(
+            band.center(),
+            Align2::CENTER_CENTER,
+            "PDF",
+            egui::FontId::proportional(9.5),
+            Color32::WHITE,
+        );
+    } else {
+        for row in 0..4 {
+            let y = page.top() + 12.0 + row as f32 * 5.5;
+            let right = if row == 3 { page.right() - 10.0 } else { page.right() - 5.0 };
+            p.line_segment(
+                [Pos2::new(page.left() + 5.0, y), Pos2::new(right, y)],
+                Stroke::new(2.0_f32, Color32::from_rgb(71, 85, 105)),
+            );
+        }
+    }
+}
+
+/// Draws a crisp custom vector trashcan icon (handle, lid, bin body, and 3 vertical ribs).
+fn draw_vector_trash_icon(p: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let st = Stroke::new(2.0_f32, color);
+    p.rect_stroke(
+        Rect::from_center_size(
+            Pos2::new(center.x, center.y - r * 0.78),
+            Vec2::new(r * 0.56, r * 0.28),
+        ),
+        Rounding::same(2.0),
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(center.x - r * 0.78, center.y - r * 0.55),
+            Pos2::new(center.x + r * 0.78, center.y - r * 0.55),
+        ],
+        Stroke::new(2.5_f32, color),
+    );
+    let body = Rect::from_min_max(
+        Pos2::new(center.x - r * 0.58, center.y - r * 0.42),
+        Pos2::new(center.x + r * 0.58, center.y + r * 0.78),
+    );
+    p.rect_stroke(body, Rounding::same(3.0), st);
+    for dx in [-0.24_f32, 0.0, 0.24] {
+        let x = center.x + r * dx;
+        p.line_segment(
+            [Pos2::new(x, body.top() + 3.5), Pos2::new(x, body.bottom() - 3.5)],
+            Stroke::new(1.6_f32, color),
+        );
+    }
 }
 
 /// Compact pill button rendered in borderless translucent glass style.

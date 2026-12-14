@@ -37,6 +37,8 @@ pub enum WebEvent {
     RemoveGDriveUrl(usize),
     /// User clicked Test & Sync Now for Google Drive from the Web Portal.
     TriggerGDriveSync,
+    /// A Text or PDF document was shared via the Web Portal.
+    ShowDocument(crate::docs::SharedDoc),
 }
 
 /// No-op web server for the browser target.
