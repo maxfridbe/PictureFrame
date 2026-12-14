@@ -524,10 +524,18 @@ pub fn android_main(app: AndroidApp) {
                     let _ = egl.destroy_surface(display, s);
                 }
             }
-            PollEvent::Main(MainEvent::WindowResized { .. }) => {
+            PollEvent::Main(
+                MainEvent::WindowResized { .. }
+                | MainEvent::ConfigChanged { .. }
+                | MainEvent::ContentRectChanged { .. },
+            ) => {
                 if let Some(native_win) = app.native_window() {
-                    gfx.width = native_win.width();
-                    gfx.height = native_win.height();
+                    let nw = native_win.width();
+                    let nh = native_win.height();
+                    if nw > 0 && nh > 0 {
+                        gfx.width = nw;
+                        gfx.height = nh;
+                    }
                 }
             }
             PollEvent::Main(MainEvent::Destroy) => {
