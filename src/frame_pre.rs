@@ -100,6 +100,11 @@ impl FrameState {
                     self.widget_state.add_and_open_doc(doc);
                     self.hud_toast = Some((format!("Opened {title}"), Instant::now()));
                 }
+                webserver::WebEvent::OpenYouTube(url) => {
+                    alog(&format!("Web/iOS Share YouTube -> NewPipe: {url}"));
+                    crate::docs::open_youtube_in_newpipe(&url);
+                    self.hud_toast = Some(("Opening YouTube in NewPipe...".to_owned(), Instant::now()));
+                }
             }
         }
 
@@ -192,6 +197,16 @@ impl FrameState {
                         format!("Document received: {title}")
                     } else {
                         format!("{title} from {sender_name}")
+                    };
+                    self.hud_toast = Some((toast, Instant::now()));
+                }
+                quickshare::QuickShareEvent::OpenYouTube { url, sender_name } => {
+                    alog(&format!("Quick Share from {sender_name} YouTube -> NewPipe: {url}"));
+                    crate::docs::open_youtube_in_newpipe(&url);
+                    let toast = if sender_name.is_empty() {
+                        "Opening YouTube in NewPipe...".to_owned()
+                    } else {
+                        format!("Opening YouTube from {sender_name}...")
                     };
                     self.hud_toast = Some((toast, Instant::now()));
                 }

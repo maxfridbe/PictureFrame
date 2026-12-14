@@ -291,6 +291,79 @@ fn render_pdf_page_sync(
     })
 }
 
+/// Extracts the first YouTube URL (`youtube.com`, `youtu.be`, `m.youtube.com`, `music.youtube.com`)
+/// found in a shared text or URL payload.
+pub fn extract_youtube_url(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';')
+        });
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("https://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("http://") {
+            r
+        } else {
+            continue;
+        };
+        let host = rest.split('/').next().unwrap_or("");
+        let host = host.split('?').next().unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host);
+        if matches!(
+            host,
+            "youtube.com"
+                | "www.youtube.com"
+                | "m.youtube.com"
+                | "music.youtube.com"
+                | "youtu.be"
+                | "www.youtu.be"
+        ) && !trimmed.chars().any(|c| c.is_control())
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Launches a YouTube URL in NewPipe (`org.schabi.newpipe/.RouterActivity`) on Android,
+/// or the default browser on desktop Linux. No-op on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_youtube_in_newpipe(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let args = [
+            "0",
+            "am",
+            "start",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            url,
+            "-n",
+            "org.schabi.newpipe/.RouterActivity",
+            "--activity-new-task",
+        ];
+        if std::process::Command::new("/system/xbin/su")
+            .args(args)
+            .spawn()
+            .is_err()
+        {
+            let _ = std::process::Command::new("/system/bin/am")
+                .args(&args[2..])
+                .spawn();
+        }
+    }
+    #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// No-op on wasm32.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub fn open_youtube_in_newpipe(_url: &str) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +377,23 @@ mod tests {
         assert!(!is_pdf_bytes(b"hello world"));
         assert_eq!(widget_key_for_filename("My Recipe.pdf"), "doc_my_recipe_pdf");
         assert_eq!(sanitize_filename("a/b:c?.txt"), "a_b_c_.txt");
+    }
+
+    #[test]
+    fn extracts_youtube_urls_from_shared_text() {
+        assert_eq!(
+            extract_youtube_url("https://youtu.be/dQw4w9WgXcQ?si=123").as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ?si=123")
+        );
+        assert_eq!(
+            extract_youtube_url("Check out https://www.youtube.com/watch?v=abc123!").as_deref(),
+            Some("https://www.youtube.com/watch?v=abc123!")
+        );
+        assert_eq!(
+            extract_youtube_url("https://m.youtube.com/shorts/xyz999").as_deref(),
+            Some("https://m.youtube.com/shorts/xyz999")
+        );
+        assert_eq!(extract_youtube_url("https://example.com/video"), None);
+        assert_eq!(extract_youtube_url("just a grocery list"), None);
     }
 }

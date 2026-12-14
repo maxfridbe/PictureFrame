@@ -39,6 +39,8 @@ pub enum WebEvent {
     TriggerGDriveSync,
     /// A Text or PDF document was shared via the Web Portal.
     ShowDocument(crate::docs::SharedDoc),
+    /// A YouTube link was shared via iOS Share Sheet / Web Portal and should open in NewPipe.
+    OpenYouTube(String),
 }
 
 /// No-op web server for the browser target.

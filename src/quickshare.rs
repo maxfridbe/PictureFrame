@@ -66,6 +66,11 @@ pub enum QuickShareEvent {
         doc: crate::docs::SharedDoc,
         sender_name: String,
     },
+    /// A YouTube URL was shared via Quick Share and should open in NewPipe.
+    OpenYouTube {
+        url: String,
+        sender_name: String,
+    },
 }
 
 /// One queued file waiting to be converted/imported by the serial worker.
@@ -286,6 +291,7 @@ impl QuickShareService {
                     transfers_bg,
                     conv_queue,
                     dir_bg,
+                    event_tx,
                     ctrl_rx,
                 ));
             });
@@ -346,6 +352,7 @@ async fn run_quickshare(
     transfers: Arc<Mutex<TransferTracker>>,
     conv_queue: Arc<ConversionQueue>,
     photo_dir: Arc<Mutex<PathBuf>>,
+    event_tx: mpsc::Sender<QuickShareEvent>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
 ) {
     let vis = if enabled {
@@ -398,6 +405,7 @@ async fn run_quickshare(
                             &transfers,
                             &conv_queue,
                             &photo_dir,
+                            &event_tx,
                         );
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -426,6 +434,7 @@ fn send_consent(msg_tx: &broadcast::Sender<ChannelMessage>, id: String, accept: 
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_channel_message(
     msg: ChannelMessage,
     msg_tx: &broadcast::Sender<ChannelMessage>,
@@ -433,6 +442,7 @@ fn handle_channel_message(
     transfers: &Arc<Mutex<TransferTracker>>,
     conv_queue: &Arc<ConversionQueue>,
     photo_dir: &Arc<Mutex<PathBuf>>,
+    event_tx: &mpsc::Sender<QuickShareEvent>,
 ) {
     if msg.direction != ChannelDirection::LibToFront {
         return;
@@ -455,7 +465,12 @@ fn handle_channel_message(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Android Device".to_owned());
             let pin_code = meta.pin_code.clone().unwrap_or_default();
-            let files = meta.files.clone().unwrap_or_default();
+            let mut files = meta.files.clone().unwrap_or_default();
+            if files.is_empty()
+                && let Some(desc) = meta.text_description.clone().filter(|s| !s.is_empty())
+            {
+                files.push(desc);
+            }
             let total_bytes = meta.total_bytes;
 
             let auto = auto_accept.load(Ordering::Relaxed);
@@ -501,17 +516,48 @@ fn handle_channel_message(
                 .map(|p| p.sender_name.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Android Device".to_owned());
-            let received_files = msg
-                .meta
-                .and_then(|m| m.files)
-                .or_else(|| removed.map(|p| p.files))
-                .unwrap_or_default();
-
             let base_dir = photo_dir
                 .lock()
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_else(|| PathBuf::from("/sdcard/Pictures"));
+
+            // Handle Quick-Shared URL or Text payloads (e.g., YouTube links -> NewPipe, notes -> Text Viewer).
+            if let Some(text) = msg
+                .meta
+                .as_ref()
+                .and_then(|m| m.text_payload.clone())
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(yt_url) = crate::docs::extract_youtube_url(&text) {
+                    log::info!("Quick Share YouTube link from {sender_name}: {yt_url}");
+                    let _ = event_tx.send(QuickShareEvent::OpenYouTube {
+                        url: yt_url,
+                        sender_name,
+                    });
+                    return;
+                }
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let fname = format!("QuickShare_{ts}.txt");
+                if let Ok(doc) = crate::docs::save_doc_bytes(
+                    &base_dir.to_string_lossy(),
+                    &fname,
+                    text.as_bytes(),
+                    crate::docs::DocKind::Text,
+                ) {
+                    let _ = event_tx.send(QuickShareEvent::DocumentReceived { doc, sender_name });
+                }
+                return;
+            }
+
+            let received_files = msg
+                .meta
+                .and_then(|m| m.files)
+                .or_else(|| removed.map(|p| p.files))
+                .unwrap_or_default();
 
             conv_queue.enqueue_batch(sender_name, received_files, base_dir);
         }

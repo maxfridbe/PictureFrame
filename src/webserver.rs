@@ -62,6 +62,8 @@ pub enum WebEvent {
     TriggerGDriveSync,
     /// A Text or PDF document was shared via the Web Portal.
     ShowDocument(crate::docs::SharedDoc),
+    /// A YouTube link was shared via iOS Share Sheet / Web Portal and should open in NewPipe.
+    OpenYouTube(String),
 }
 
 /// Shared runtime configuration and auth state for the web server.
@@ -491,6 +493,19 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                 );
                 return;
             }
+            // Check if a shared text/URL payload contains a YouTube link -> launch NewPipe!
+            if let Ok(txt) = std::str::from_utf8(payload)
+                && let Some(yt_url) = crate::docs::extract_youtube_url(txt)
+            {
+                let _ = tx.send(WebEvent::OpenYouTube(yt_url));
+                send_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    b"Opening YouTube in NewPipe!",
+                );
+                return;
+            }
             if is_ics_payload(payload) {
                 let (added, upcoming) = import_ics_into_feed(&photo_dir, payload);
                 if added > 0 {
@@ -591,6 +606,19 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
             } else {
                 &body
             };
+            // Check if a shared text/URL payload contains a YouTube link -> launch NewPipe!
+            if let Ok(txt) = std::str::from_utf8(payload)
+                && let Some(yt_url) = crate::docs::extract_youtube_url(txt)
+            {
+                let _ = tx.send(WebEvent::OpenYouTube(yt_url));
+                send_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    b"Opening YouTube in NewPipe!",
+                );
+                return;
+            }
             if is_ics_payload(payload) {
                 let (added, upcoming) = import_ics_into_feed(&photo_dir, payload);
                 if added > 0 {
@@ -1318,7 +1346,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
       <div class="card">
         <div style="font-size:16px;font-weight:700;margin-bottom:6px;">iPhone Share Sheet Setup</div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">
-          Share Photos, PDFs, Notes, or Calendar (.ics) straight from the iOS Share Sheet over local Wi-Fi (works over HTTP, no extra app needed).
+          Share Photos, YouTube links (opens in NewPipe!), PDFs, Notes, or Calendar (.ics) straight from the iOS Share Sheet over local Wi-Fi (works over HTTP, no extra app needed).
         </div>
         <div class="field">
           <label>Your Personal iPhone Share URL</label>

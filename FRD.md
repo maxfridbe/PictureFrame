@@ -117,6 +117,7 @@
   - **Calendar (`.ics`):** Parsed, added to calendar events, and opens the calendar to the imported date range.
   - **Text Files (`.txt`, `.md`, `.log`, `.csv`, `.json`, etc.):** Saved to `<photo_dir>/shared_docs/`, immediately opens the fullscreen scrollable Text Viewer (`A−` / `A+` font sizing), and adds a collapsed TXT icon widget.
   - **PDF Documents (`.pdf`):** Saved to `<photo_dir>/shared_docs/`, rasterized off-thread using pure-Rust `hayro`, immediately opens the fullscreen PDF Viewer (page swipe, `◀ Prev`/`Next ▶`, `−`/`100%`/`+` zoom, 2-finger pinch zoom, drag-to-pan), and adds a collapsed PDF icon widget.
+  - **YouTube Links (`youtube.com`, `youtu.be`, `m.youtube.com`, `music.youtube.com`):** Automatically detected in Quick Share URL/Text payloads and `/api/ios-share` and launched directly in **NewPipe** (`org.schabi.newpipe/.RouterActivity`).
 
 ### 5.2 Built-In Web Portal & PWA (`src/webserver.rs`)
 - Optional embedded HTTP server (configurable port, default `8080`) discoverable via mDNS (`<frame-name>.local`).

@@ -71,6 +71,13 @@ pub enum QuickShareEvent {
         /// Sender device name.
         sender_name: String,
     },
+    /// A YouTube URL was shared via Quick Share and should open in NewPipe.
+    OpenYouTube {
+        /// YouTube URL to play.
+        url: String,
+        /// Sender device name.
+        sender_name: String,
+    },
 }
 
 /// No-op Quick Share receiver for the browser target.
