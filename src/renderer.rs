@@ -36,18 +36,67 @@ void main() {
 }
 "#;
 
-/// Textured quad fragment shader with uniform alpha for cross-fading.
+/// Textured quad fragment shader with uniform alpha for cross-fading and optional
+/// 13-tap radial Gaussian blur + dim for ambient blurred reflection fill.
 const FRAG_SRC: &str = r#"
 precision mediump float;
 varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_alpha;
+uniform float u_blur;
+uniform float u_dim;
 
 void main() {
-    vec4 color = texture2D(u_tex, v_uv);
-    gl_FragColor = vec4(color.rgb, color.a * u_alpha);
+    if (u_blur <= 0.0001) {
+        vec4 color = texture2D(u_tex, v_uv);
+        gl_FragColor = vec4(color.rgb * u_dim, color.a * u_alpha);
+        return;
+    }
+    vec2 r1 = vec2(u_blur * 0.55);
+    vec2 r2 = vec2(u_blur);
+    vec2 d2 = vec2(u_blur * 0.7071);
+    vec4 acc = texture2D(u_tex, v_uv) * 0.16;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( r1.x,  0.0), 0.0, 1.0)) * 0.09;
+    acc += texture2D(u_tex, clamp(v_uv + vec2(-r1.x,  0.0), 0.0, 1.0)) * 0.09;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( 0.0,  r1.y), 0.0, 1.0)) * 0.09;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( 0.0, -r1.y), 0.0, 1.0)) * 0.09;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( r2.x,  0.0), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2(-r2.x,  0.0), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( 0.0,  r2.y), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( 0.0, -r2.y), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( d2.x,  d2.y), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2(-d2.x,  d2.y), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2( d2.x, -d2.y), 0.0, 1.0)) * 0.06;
+    acc += texture2D(u_tex, clamp(v_uv + vec2(-d2.x, -d2.y), 0.0, 1.0)) * 0.06;
+    gl_FragColor = vec4(acc.rgb * u_dim, acc.a * u_alpha);
 }
 "#;
+
+/// Aspect-ratio mismatch above which `FitMode::Cover` switches to blurred reflection fill.
+const BLURRED_FILL_COVER_THRESHOLD: f32 = 1.35;
+
+/// Aspect-ratio mismatch above which `FitMode::Contain` / pinch-fit draws a blurred backdrop.
+const BLURRED_FILL_CONTAIN_THRESHOLD: f32 = 1.04;
+
+/// Returns `true` when the slide should render a blurred reflection backdrop behind a
+/// `Contain`-fitted foreground instead of cropping heavily or showing black bars.
+pub fn should_use_blurred_fill(
+    img_aspect: f32,
+    scr_aspect: f32,
+    fit_mode: FitMode,
+    blurred_fill: bool,
+    exact_fit: bool,
+) -> bool {
+    if !blurred_fill || img_aspect <= 0.0 || scr_aspect <= 0.0 {
+        return false;
+    }
+    let mismatch = (img_aspect / scr_aspect).max(scr_aspect / img_aspect);
+    if exact_fit || fit_mode == FitMode::Contain {
+        mismatch > BLURRED_FILL_CONTAIN_THRESHOLD
+    } else {
+        mismatch > BLURRED_FILL_COVER_THRESHOLD
+    }
+}
 
 /// Vertex data for a unit fullscreen quad: (x, y, u, v) as a 4-vertex triangle strip.
 const QUAD_VERTS: [f32; 16] = [
@@ -307,6 +356,8 @@ pub struct SlideRenderer {
     u_offset: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
     u_alpha: Option<glow::UniformLocation>,
+    u_blur: Option<glow::UniformLocation>,
+    u_dim: Option<glow::UniformLocation>,
     clock_fbo: glow::Framebuffer,
     clock_tex: glow::Texture,
 }
@@ -338,6 +389,8 @@ impl SlideRenderer {
             let u_offset = gl.get_uniform_location(program, "u_offset");
             let u_tex = gl.get_uniform_location(program, "u_tex");
             let u_alpha = gl.get_uniform_location(program, "u_alpha");
+            let u_blur = gl.get_uniform_location(program, "u_blur");
+            let u_dim = gl.get_uniform_location(program, "u_dim");
 
             // Create offscreen FBO + RGBA8 texture for pixel-inverting clock text.
             let clock_tex = gl
@@ -400,6 +453,8 @@ impl SlideRenderer {
                 u_offset,
                 u_tex,
                 u_alpha,
+                u_blur,
+                u_dim,
                 clock_fbo,
                 clock_tex,
             })
@@ -417,6 +472,7 @@ impl SlideRenderer {
         fade_alpha: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        blurred_fill: bool,
         exact_fit: bool,
     ) {
         // SAFETY: `self.gl` is bound to a current GLES 2.0 context on this thread.
@@ -434,6 +490,7 @@ impl SlideRenderer {
                         0.0,
                         total_slide_secs,
                         fit_mode,
+                        blurred_fill,
                         exact_fit,
                     );
                 }
@@ -452,6 +509,7 @@ impl SlideRenderer {
                     0.0,
                     total_slide_secs,
                     fit_mode,
+                    blurred_fill,
                     exact_fit,
                 );
             }
@@ -472,6 +530,7 @@ impl SlideRenderer {
         offset_px: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        blurred_fill: bool,
         exact_fit: bool,
     ) {
         let gl = &self.gl;
@@ -510,6 +569,7 @@ impl SlideRenderer {
                     shift_ndc,
                     total_slide_secs,
                     fit_mode,
+                    blurred_fill,
                     exact_fit,
                 );
             }
@@ -581,6 +641,8 @@ impl SlideRenderer {
             gl.uniform_2_f32(self.u_scale.as_ref(), hx, -hy);
             gl.uniform_2_f32(self.u_offset.as_ref(), cx, cy);
             gl.uniform_1_f32(self.u_alpha.as_ref(), 1.0);
+            gl.uniform_1_f32(self.u_blur.as_ref(), 0.0);
+            gl.uniform_1_f32(self.u_dim.as_ref(), 1.0);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
             gl.disable_vertex_attrib_array(self.a_pos);
@@ -650,9 +712,16 @@ impl SlideRenderer {
         shift_ndc_x: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        blurred_fill: bool,
         exact_fit: bool,
     ) {
         let gl = &self.gl;
+        let img_aspect = slide.width as f32 / slide.height.max(1) as f32;
+        let scr_aspect = screen_w.max(1) as f32 / screen_h.max(1) as f32;
+
+        let use_blur_bg =
+            should_use_blurred_fill(img_aspect, scr_aspect, fit_mode, blurred_fill, exact_fit);
+
         let (zoom, pan_x, pan_y, eff_fit) = if exact_fit {
             (1.0, 0.0, 0.0, FitMode::Contain)
         } else {
@@ -661,44 +730,72 @@ impl SlideRenderer {
                 lerp(slide.motion.zoom_start, slide.motion.zoom_end, t),
                 lerp(slide.motion.pan_start[0], slide.motion.pan_end[0], t),
                 lerp(slide.motion.pan_start[1], slide.motion.pan_end[1], t),
-                fit_mode,
+                if use_blur_bg {
+                    FitMode::Contain
+                } else {
+                    fit_mode
+                },
             )
         };
-
-        let img_aspect = slide.width as f32 / slide.height.max(1) as f32;
-        let scr_aspect = screen_w.max(1) as f32 / screen_h.max(1) as f32;
-
-        let (base_sx, base_sy) = match eff_fit {
-            FitMode::Cover => {
-                if img_aspect > scr_aspect {
-                    (img_aspect / scr_aspect, 1.0)
-                } else {
-                    (1.0, scr_aspect / img_aspect)
-                }
-            }
-            FitMode::Contain => {
-                if img_aspect > scr_aspect {
-                    (1.0, scr_aspect / img_aspect)
-                } else {
-                    (img_aspect / scr_aspect, 1.0)
-                }
-            }
-        };
-
-        let sx = base_sx * zoom;
-        let sy = base_sy * zoom;
-        // Clamp pan so cover mode never reveals black edges.
-        let max_pan_x = (sx - 1.0).max(0.0);
-        let max_pan_y = (sy - 1.0).max(0.0);
-        let ox = pan_x.clamp(-max_pan_x, max_pan_x) + shift_ndc_x;
-        let oy = pan_y.clamp(-max_pan_y, max_pan_y);
 
         // SAFETY: Program and VBO are guaranteed bound by caller precondition.
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(slide.texture));
+
+            // Pass 1: blurred reflection backdrop filling the full screen behind mismatched photos.
+            if use_blur_bg {
+                let (cov_sx, cov_sy) = if img_aspect > scr_aspect {
+                    (img_aspect / scr_aspect, 1.0)
+                } else {
+                    (1.0, scr_aspect / img_aspect)
+                };
+                let bg_zoom = 1.08 + (zoom - 1.0) * 0.45;
+                let bg_sx = cov_sx * bg_zoom;
+                let bg_sy = cov_sy * bg_zoom;
+                let bg_max_x = (bg_sx - 1.0).max(0.0);
+                let bg_max_y = (bg_sy - 1.0).max(0.0);
+                let bg_ox = (pan_x * 0.5).clamp(-bg_max_x, bg_max_x) + shift_ndc_x;
+                let bg_oy = (pan_y * 0.5).clamp(-bg_max_y, bg_max_y);
+
+                gl.uniform_2_f32(self.u_scale.as_ref(), bg_sx, bg_sy);
+                gl.uniform_2_f32(self.u_offset.as_ref(), bg_ox, bg_oy);
+                gl.uniform_1_f32(self.u_alpha.as_ref(), alpha);
+                gl.uniform_1_f32(self.u_blur.as_ref(), 0.032);
+                gl.uniform_1_f32(self.u_dim.as_ref(), 0.56);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+
+            // Pass 2: crisp foreground slide with Ken Burns motion.
+            let (base_sx, base_sy) = match eff_fit {
+                FitMode::Cover => {
+                    if img_aspect > scr_aspect {
+                        (img_aspect / scr_aspect, 1.0)
+                    } else {
+                        (1.0, scr_aspect / img_aspect)
+                    }
+                }
+                FitMode::Contain => {
+                    if img_aspect > scr_aspect {
+                        (1.0, scr_aspect / img_aspect)
+                    } else {
+                        (img_aspect / scr_aspect, 1.0)
+                    }
+                }
+            };
+
+            let sx = base_sx * zoom;
+            let sy = base_sy * zoom;
+            // Clamp pan so cover mode never reveals black edges.
+            let max_pan_x = (sx - 1.0).max(0.0);
+            let max_pan_y = (sy - 1.0).max(0.0);
+            let ox = pan_x.clamp(-max_pan_x, max_pan_x) + shift_ndc_x;
+            let oy = pan_y.clamp(-max_pan_y, max_pan_y);
+
             gl.uniform_2_f32(self.u_scale.as_ref(), sx, sy);
             gl.uniform_2_f32(self.u_offset.as_ref(), ox, oy);
             gl.uniform_1_f32(self.u_alpha.as_ref(), alpha);
+            gl.uniform_1_f32(self.u_blur.as_ref(), 0.0);
+            gl.uniform_1_f32(self.u_dim.as_ref(), 1.0);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
     }
@@ -774,4 +871,65 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn smoothstep(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blurred_fill_triggers_only_when_enabled_and_mismatched() {
+        let scr_16_9 = 1920.0 / 1080.0;
+        let landscape_4_3 = 4.0 / 3.0; // mismatch 1.33 <= 1.35
+        let portrait_3_4 = 3.0 / 4.0; // mismatch 2.37 > 1.35
+        let panorama_21_9 = 2.6; // mismatch 1.46 > 1.35
+
+        // Disabled -> never triggers
+        assert!(!should_use_blurred_fill(
+            portrait_3_4,
+            scr_16_9,
+            FitMode::Cover,
+            false,
+            false
+        ));
+
+        // Cover mode: 4:3 stays full-bleed; portrait & wide panorama get blurred fill
+        assert!(!should_use_blurred_fill(
+            landscape_4_3,
+            scr_16_9,
+            FitMode::Cover,
+            true,
+            false
+        ));
+        assert!(should_use_blurred_fill(
+            portrait_3_4,
+            scr_16_9,
+            FitMode::Cover,
+            true,
+            false
+        ));
+        assert!(should_use_blurred_fill(
+            panorama_21_9,
+            scr_16_9,
+            FitMode::Cover,
+            true,
+            false
+        ));
+
+        // Contain / exact_fit: any visible letterbox (> 1.04) gets blurred fill, exact 16:9 does not
+        assert!(should_use_blurred_fill(
+            landscape_4_3,
+            scr_16_9,
+            FitMode::Contain,
+            true,
+            false
+        ));
+        assert!(!should_use_blurred_fill(
+            scr_16_9,
+            scr_16_9,
+            FitMode::Contain,
+            true,
+            true
+        ));
+    }
 }

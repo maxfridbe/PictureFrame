@@ -955,6 +955,27 @@ fn draw_tab_slideshow(
     });
     ui.add_space(10.0);
 
+    // Blurred ambient reflection fill for mismatched portrait/landscape photos
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Blurred Fill").size(16.0).color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new("Soft blurred reflection behind portrait or wide photos")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pill_toggle(ui, "Off", !draft_cfg.blurred_fill, || {
+                draft_cfg.blurred_fill = false;
+            });
+            pill_toggle(ui, "On", draft_cfg.blurred_fill, || {
+                draft_cfg.blurred_fill = true;
+            });
+        });
+    });
+    ui.add_space(10.0);
+
     // Motion
     ui.horizontal(|ui| {
         ui.label(RichText::new("Motion").size(16.0).color(TEXT_PRIMARY));

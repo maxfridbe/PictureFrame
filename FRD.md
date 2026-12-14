@@ -26,9 +26,10 @@
 - **Ken Burns Motion & Transitions:**
   - Configurable Ken Burns motion intensity (`Off`, `Subtle`, `Medium`, `Strong`), slide duration (`slide_secs`), and cross-fade transition duration (`transition_secs`).
   - Smooth cubic-eased card-carousel horizontal swiping with spring-back when a swipe does not pass the commit threshold.
-- **Fit Modes (`FitMode`):**
+- **Fit Modes (`FitMode`) & Blurred Ambient Fill (`blurred_fill`, default `true`):**
   - `Cover` (default): Scales image to fill the entire viewport without black bars.
   - `Contain`: Scales image so the entire frame is visible with letterboxing.
+  - **Blurred Reflection Fill (configurable in Settings):** When enabled and a photo's aspect ratio would require excessive cropping (`> 1.35×` mismatch in `Cover` mode, e.g., portrait phone photos on a landscape 16:9 frame or ultra-wide panoramas, or any letterboxed photo in `Contain`/pinch-fit), a GPU 13-tap Gaussian-blurred and dimmed copy of the photo fills the background while the crisp `Contain`-fitted foreground runs the Ken Burns zoom/pan animation on top.
 - **Embedded Motion Photos (`src/motion_photo.rs`):**
   - Optional playback of embedded MP4 video clips extracted from Samsung (`MotionPhoto_Data`) and Google Pixel (`ftyp` trailer) JPEG/HEIC files.
   - Hardware-accelerated H.264/HEVC decoding on Android via NDK `libmediandk.so` (`AMediaExtractor` + `AMediaCodec`), with software OpenH264 fallback.

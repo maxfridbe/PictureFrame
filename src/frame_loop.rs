@@ -82,6 +82,7 @@ impl FrameState {
                 offset_px,
                 self.cfg.slide_secs + self.cfg.transition_secs,
                 self.cfg.fit_mode,
+                self.cfg.blurred_fill,
                 self.pinch_fit_active,
             );
         } else {
@@ -98,6 +99,7 @@ impl FrameState {
                 fade_alpha,
                 self.cfg.slide_secs + self.cfg.transition_secs,
                 self.cfg.fit_mode,
+                self.cfg.blurred_fill,
                 self.pinch_fit_active,
             );
         }

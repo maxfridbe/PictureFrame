@@ -315,6 +315,10 @@ pub struct FrameConfig {
     pub transition_secs: f32,
     /// Aspect-ratio scaling policy.
     pub fit_mode: FitMode,
+    /// Fill side/top margins with a blurred reflection backdrop when a photo's aspect
+    /// ratio would otherwise require excessive cropping to fill the screen.
+    #[serde(default = "default_true")]
+    pub blurred_fill: bool,
     /// Ken Burns pan-and-zoom strength.
     pub motion: MotionLevel,
     /// Play embedded Motion Photo video clips (Samsung / Google Pixel) once per slide.
@@ -406,6 +410,7 @@ impl Default for FrameConfig {
             slide_secs: DEFAULT_SLIDE_SECS,
             transition_secs: DEFAULT_TRANSITION_SECS,
             fit_mode: FitMode::Cover,
+            blurred_fill: true,
             motion: MotionLevel::Normal,
             motion_photos_enabled: true,
             order: OrderMode::DailyRandom,
