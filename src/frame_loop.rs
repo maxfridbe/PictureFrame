@@ -204,7 +204,7 @@ impl FrameState {
                 .unwrap_or_else(|| "Not connected".to_owned());
             let gdrive_status = self.gdrive.status();
             self.web_server
-                .update_gdrive(&self.cfg.gdrive_url, gdrive_status.clone());
+                .update_gdrive(&self.cfg.gdrive_urls, gdrive_status.clone());
             let status = StatusSnapshot {
                 current_name: curr_name,
                 photo_count: self.queue.len(),
@@ -603,17 +603,26 @@ impl FrameState {
                     &self.cfg.photo_dir,
                 );
             }
-            UiAction::SetGDriveUrl(url) => {
-                self.cfg.gdrive_url = url.clone();
-                self.draft_cfg.gdrive_url = url;
-                self.cfg.save(config_dir);
-                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+            UiAction::AddGDriveUrl(url) => {
+                let clean = url.trim().to_owned();
+                if !clean.is_empty() && !self.cfg.gdrive_urls.iter().any(|u| u.trim() == clean) {
+                    self.cfg.gdrive_urls.push(clean);
+                    self.draft_cfg.gdrive_urls = self.cfg.gdrive_urls.clone();
+                    self.cfg.save(config_dir);
+                    self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
+                    self.gdrive.trigger_now();
+                }
             }
-            UiAction::TestGDriveSync(url) => {
-                self.cfg.gdrive_url = url.clone();
-                self.draft_cfg.gdrive_url = url;
-                self.cfg.save(config_dir);
-                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+            UiAction::RemoveGDriveUrl(idx) => {
+                if idx < self.cfg.gdrive_urls.len() {
+                    self.cfg.gdrive_urls.remove(idx);
+                    self.draft_cfg.gdrive_urls = self.cfg.gdrive_urls.clone();
+                    self.cfg.save(config_dir);
+                    self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
+                }
+            }
+            UiAction::TestGDriveSync => {
+                self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
                 self.gdrive.trigger_now();
             }
             UiAction::ResetWidgetLayout => {
@@ -760,7 +769,7 @@ impl FrameState {
                     &self.cfg.quickshare_name,
                     &self.cfg.photo_dir,
                 );
-                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+                self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
                 if need_rescan {
                     if let Some(g) = gfx.gl.as_ref() {
                         if let Some(s) = self.prev_slide.take() {

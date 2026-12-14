@@ -379,9 +379,12 @@ pub struct FrameConfig {
     /// Custom user-dragged widget positions (`widget_id -> [x, y]`).
     #[serde(default)]
     pub widget_positions: HashMap<String, [f32; 2]>,
-    /// Public Google Drive shared folder URL (or folder ID) for automatic photo sync.
+    /// Legacy single Google Drive URL (automatically migrated into `gdrive_urls`).
     #[serde(default)]
     pub gdrive_url: String,
+    /// Public Google Drive shared folder URLs (or folder IDs) for automatic photo sync.
+    #[serde(default)]
+    pub gdrive_urls: Vec<String>,
     /// Overlay widget visibility settings.
     #[serde(default)]
     pub widgets: WidgetToggles,
@@ -420,6 +423,7 @@ impl Default for FrameConfig {
             clock_shadow: true,
             widget_positions: HashMap::new(),
             gdrive_url: String::new(),
+            gdrive_urls: Vec::new(),
             widgets: WidgetToggles::default(),
         }
     }
@@ -441,6 +445,13 @@ impl FrameConfig {
         self.tz_offset_hours = self.tz_offset_hours.clamp(-12, 14);
         self.brightness = self.brightness.clamp(25, 255);
         self.ui_scale = self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        // Migrate legacy single `gdrive_url` into `gdrive_urls` seamlessly.
+        let legacy = self.gdrive_url.trim().to_owned();
+        if !legacy.is_empty() && !self.gdrive_urls.iter().any(|u| u.trim() == legacy) {
+            self.gdrive_urls.push(legacy);
+        }
+        self.gdrive_url.clear();
+        self.gdrive_urls.retain(|u| !u.trim().is_empty());
     }
 
     /// Returns the JSON config path inside the provided base directory.

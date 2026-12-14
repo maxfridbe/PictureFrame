@@ -139,7 +139,7 @@ impl FrameState {
         let weather_lon = cfg.weather_lon;
         let adb_debug = cfg.adb_debug_enabled;
         let mdns_slug = cfg.mdns_slug();
-        let gdrive_url = cfg.gdrive_url.clone();
+        let gdrive_urls = cfg.gdrive_urls.clone();
 
         Self {
             cfg,
@@ -164,7 +164,7 @@ impl FrameState {
                 photo_dir.clone(),
             ),
             gdrive: crate::gdrive::GDriveSync::start(
-                gdrive_url,
+                gdrive_urls,
                 photo_dir.clone(),
                 config_dir.to_path_buf(),
             ),

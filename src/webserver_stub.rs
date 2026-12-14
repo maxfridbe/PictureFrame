@@ -31,8 +31,10 @@ pub enum WebEvent {
     UpdateEvents(Vec<UpcomingItem>),
     /// Authorized users list changed; persist to `FrameConfig`.
     UsersChanged(Vec<AuthorizedUser>),
-    /// Public Google Drive folder URL was updated from the Web Portal.
-    UpdateGDriveUrl(String),
+    /// Public Google Drive folder URL was added from the Web Portal.
+    AddGDriveUrl(String),
+    /// Public Google Drive folder URL was removed from the Web Portal.
+    RemoveGDriveUrl(usize),
     /// User clicked Test & Sync Now for Google Drive from the Web Portal.
     TriggerGDriveSync,
 }
@@ -68,7 +70,7 @@ impl WebServer {
     }
 
     /// No-op on web (Google Drive sync status).
-    pub fn update_gdrive(&self, _url: &str, _status: crate::gdrive::GDriveStatus) {}
+    pub fn update_gdrive(&self, _urls: &[String], _status: crate::gdrive::GDriveStatus) {}
 
     /// Always `None` on web (no pairing in a browser).
     pub fn pending_pair(&self) -> Option<PendingPair> {

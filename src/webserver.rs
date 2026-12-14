@@ -54,8 +54,10 @@ pub enum WebEvent {
     UpdateEvents(Vec<UpcomingItem>),
     /// Authorized users list changed; persist to `FrameConfig`.
     UsersChanged(Vec<AuthorizedUser>),
-    /// Public Google Drive folder URL was updated from the Web Portal.
-    UpdateGDriveUrl(String),
+    /// Public Google Drive folder URL was added from the Web Portal.
+    AddGDriveUrl(String),
+    /// Public Google Drive folder URL was removed from the Web Portal.
+    RemoveGDriveUrl(usize),
     /// User clicked Test & Sync Now for Google Drive from the Web Portal.
     TriggerGDriveSync,
 }
@@ -66,7 +68,7 @@ struct WebShared {
     password: String,
     users: Vec<AuthorizedUser>,
     pending_pair: Option<PendingPair>,
-    gdrive_url: String,
+    gdrive_urls: Vec<String>,
     gdrive_status: crate::gdrive::GDriveStatus,
 }
 
@@ -92,7 +94,7 @@ impl WebServer {
             password,
             users,
             pending_pair: None,
-            gdrive_url: String::new(),
+            gdrive_urls: Vec::new(),
             gdrive_status: crate::gdrive::GDriveStatus::default(),
         }));
         let (tx, rx) = mpsc::channel();
@@ -126,10 +128,10 @@ impl WebServer {
         }
     }
 
-    /// Updates the cached Google Drive URL & live sync status exposed to `/api/gdrive`.
-    pub fn update_gdrive(&self, url: &str, status: crate::gdrive::GDriveStatus) {
+    /// Updates the cached Google Drive URLs & live sync status exposed to `/api/gdrive`.
+    pub fn update_gdrive(&self, urls: &[String], status: crate::gdrive::GDriveStatus) {
         if let Ok(mut sh) = self.shared.lock() {
-            sh.gdrive_url = url.to_owned();
+            sh.gdrive_urls = urls.to_vec();
             sh.gdrive_status = status;
         }
     }
@@ -649,28 +651,32 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
             }
         }
         ("GET", "/api/gdrive") => {
-            let (url, status) = {
+            let (urls, status) = {
                 let sh = shared.lock().unwrap();
-                (sh.gdrive_url.clone(), sh.gdrive_status.clone())
+                (sh.gdrive_urls.clone(), sh.gdrive_status.clone())
             };
             let resp = format!(
-                r#"{{"url":{},"status":{}}}"#,
-                serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_owned()),
+                r#"{{"urls":{},"status":{}}}"#,
+                serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_owned()),
                 serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_owned())
             );
             send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
         }
-        ("POST", "/api/gdrive") => {
+        ("POST", "/api/gdrive") | ("POST", "/api/gdrive/add") => {
             #[derive(Deserialize)]
             struct DriveReq {
                 url: String,
             }
             if let Ok(req) = serde_json::from_slice::<DriveReq>(&body) {
                 let clean = req.url.trim().to_owned();
-                if let Ok(mut sh) = shared.lock() {
-                    sh.gdrive_url = clean.clone();
+                if !clean.is_empty() {
+                    if let Ok(mut sh) = shared.lock()
+                        && !sh.gdrive_urls.iter().any(|u| u.trim() == clean)
+                    {
+                        sh.gdrive_urls.push(clean.clone());
+                    }
+                    let _ = tx.send(WebEvent::AddGDriveUrl(clean));
                 }
-                let _ = tx.send(WebEvent::UpdateGDriveUrl(clean));
                 send_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
             } else {
                 send_response(
@@ -678,6 +684,28 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                     "400 Bad Request",
                     "application/json",
                     br#"{"ok":false,"error":"Invalid JSON"}"#,
+                );
+            }
+        }
+        ("POST", "/api/gdrive/delete") => {
+            #[derive(Deserialize)]
+            struct DelDriveReq {
+                index: usize,
+            }
+            if let Ok(req) = serde_json::from_slice::<DelDriveReq>(&body) {
+                if let Ok(mut sh) = shared.lock()
+                    && req.index < sh.gdrive_urls.len()
+                {
+                    sh.gdrive_urls.remove(req.index);
+                }
+                let _ = tx.send(WebEvent::RemoveGDriveUrl(req.index));
+                send_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
+            } else {
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"Bad index"}"#,
                 );
             }
         }
@@ -1136,16 +1164,17 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <div id="tabDrive" class="hidden">
       <div class="card">
         <div class="field">
-          <label>Public Google Drive Folder Link</label>
+          <label>Add Public Google Drive Folder Link</label>
           <input id="gdUrl" placeholder="https://drive.google.com/drive/folders/...">
         </div>
-        <button class="btn" onclick="saveDriveUrl()">Save &amp; Test Link</button>
-        <button class="btn ghost" onclick="testDriveNow()">Sync Now</button>
+        <button class="btn" onclick="addDriveUrl()">Add &amp; Sync Folder</button>
+        <button class="btn ghost" onclick="testDriveNow()">Sync All Folders Now</button>
         <div id="gdStatus" class="status"></div>
       </div>
       <div class="card" id="gdInfoCard">
-        <div style="font-size:15px;font-weight:700;margin-bottom:6px;" id="gdFolderTitle">Drive Sync Status</div>
-        <div style="font-size:13px;color:var(--muted);line-height:1.5;" id="gdInfoBody">Loading status...</div>
+        <div style="font-size:15px;font-weight:700;margin-bottom:6px;" id="gdFolderTitle">Synced Google Drive Folders</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;" id="gdSummary">Loading...</div>
+        <div id="gdLinkList"></div>
       </div>
     </div>
   </div>
@@ -1274,36 +1303,56 @@ async function loadDriveStatus() {
   const r = await signedFetch('GET', '/api/gdrive');
   if (!r.ok) return;
   const data = await r.json();
-  if (data.url !== undefined && document.activeElement !== document.getElementById('gdUrl')) {
-    document.getElementById('gdUrl').value = data.url || '';
-  }
+  const urls = data.urls || [];
   const st = data.status || {};
-  document.getElementById('gdFolderTitle').textContent = st.folder_name ? ('Folder: ' + st.folder_name) : 'Drive Sync Status';
-  const errHtml = st.last_error ? `<div style="color:#fca5a5;margin-top:6px;">Error: ${esc(st.last_error)}</div>` : '';
+  const links = st.links || [];
   const mins = Math.max(1, Math.round((st.next_interval_secs || 900) / 60));
   const sched = mins >= 1440 ? (Math.round(mins / 1440) + 'd') : (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm'));
-  document.getElementById('gdInfoBody').innerHTML =
-    `<div>${esc(st.status_text || 'Not configured')}</div>` +
-    `<div style="margin-top:6px;">Images in folder: <strong>${st.total_images_found || 0}</strong> &bull; Imported total: <strong>${st.total_imported_ever || 0}</strong> &bull; Check interval: <strong>${sched}</strong></div>` +
-    errHtml;
+  document.getElementById('gdSummary').innerHTML =
+    `${esc(st.status_text || 'Ready')} &bull; Imported total: <strong>${st.total_imported_ever || 0}</strong> &bull; Check interval: <strong>${sched}</strong>`;
+  const listEl = document.getElementById('gdLinkList');
+  listEl.innerHTML = '';
+  if (urls.length === 0) {
+    listEl.innerHTML = '<div class="emptyState">No Google Drive folders added yet.</div>';
+    return;
+  }
+  urls.forEach((u, idx) => {
+    const ls = links.find(l => l.url === u) || {};
+    const row = document.createElement('div');
+    row.className = 'ev';
+    const title = ls.folder_name || 'Google Drive Folder';
+    const subColor = ls.last_error ? '#fca5a5' : '#86efac';
+    row.innerHTML = `<div style="min-width:0;flex:1;"><div class="ev-title" style="font-size:15px;">${esc(title)}</div><div class="ev-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(u)}</div><div style="font-size:12px;color:${subColor};margin-top:3px;">${esc(ls.status_text || 'Queued...')}</div></div>`;
+    const dBtn = document.createElement('button');
+    dBtn.className = 'delBtn'; dBtn.textContent = 'Delete';
+    dBtn.onclick = async () => {
+      dBtn.disabled = true; dBtn.textContent = '...';
+      await signedFetch('POST', '/api/gdrive/delete', JSON.stringify({ index: idx }), 'application/json');
+      setTimeout(loadDriveStatus, 400);
+    };
+    row.appendChild(dBtn);
+    listEl.appendChild(row);
+  });
 }
 
-async function saveDriveUrl() {
+async function addDriveUrl() {
   const url = document.getElementById('gdUrl').value.trim();
-  document.getElementById('gdStatus').textContent = 'Saving & testing Google Drive link...';
-  const r = await signedFetch('POST', '/api/gdrive', JSON.stringify({ url }), 'application/json');
+  if (!url) return;
+  document.getElementById('gdStatus').textContent = 'Adding & syncing Google Drive folder...';
+  const r = await signedFetch('POST', '/api/gdrive/add', JSON.stringify({ url }), 'application/json');
   if (r.ok) {
-    document.getElementById('gdStatus').textContent = url ? 'Saved! Enumerating & syncing photos...' : 'Google Drive link cleared.';
-    setTimeout(loadDriveStatus, 2500);
-    setTimeout(loadDriveStatus, 6500);
+    document.getElementById('gdUrl').value = '';
+    document.getElementById('gdStatus').textContent = 'Folder added! Enumerating & importing photos...';
+    setTimeout(loadDriveStatus, 1500);
+    setTimeout(loadDriveStatus, 5000);
   }
 }
 
 async function testDriveNow() {
-  document.getElementById('gdStatus').textContent = 'Triggering Google Drive sync...';
+  document.getElementById('gdStatus').textContent = 'Syncing all Google Drive folders...';
   await signedFetch('POST', '/api/gdrive/test');
-  setTimeout(loadDriveStatus, 2500);
-  setTimeout(loadDriveStatus, 6500);
+  setTimeout(loadDriveStatus, 2000);
+  setTimeout(loadDriveStatus, 6000);
 }
 
 function setMode(m) {

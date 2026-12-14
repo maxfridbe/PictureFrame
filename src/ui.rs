@@ -108,10 +108,12 @@ pub enum UiAction {
     RevokeUser(String),
     /// Enable/disable Android Quick Share LAN receiver and auto-accept mode.
     SetQuickShare(bool, bool),
-    /// Save a public Google Drive folder URL without blocking.
-    SetGDriveUrl(String),
-    /// Save a public Google Drive folder URL and trigger an immediate test & sync.
-    TestGDriveSync(String),
+    /// Add a public Google Drive folder URL and immediately sync it.
+    AddGDriveUrl(String),
+    /// Remove a configured Google Drive folder URL by index.
+    RemoveGDriveUrl(usize),
+    /// Trigger an immediate test & sync across all configured Google Drive folders.
+    TestGDriveSync,
     /// Reset all dragged widget positions back to default layout.
     ResetWidgetLayout,
     /// Advance immediately to the next photo.
@@ -154,6 +156,8 @@ pub struct SettingsUiState {
     pub name_shift: bool,
     /// Inline touch keyboard open for typing a Google Drive URL/ID (`Drive` tab).
     pub editing_gdrive_url: bool,
+    /// Draft text for adding a new Google Drive folder URL/ID (`Drive` tab).
+    pub gdrive_input: String,
 }
 
 impl SettingsUiState {
@@ -171,6 +175,7 @@ impl SettingsUiState {
             editing_frame_name: false,
             name_shift: false,
             editing_gdrive_url: false,
+            gdrive_input: String::new(),
         };
         st.refresh_dir();
         st
@@ -1315,7 +1320,7 @@ fn draw_tab_location(
     action
 }
 
-/// Google Drive public folder sync settings tab.
+/// Google Drive public folder sync settings tab (supports multiple links + delete).
 fn draw_tab_drive(
     ui: &mut egui::Ui,
     draft_cfg: &mut FrameConfig,
@@ -1327,17 +1332,18 @@ fn draw_tab_drive(
 
     ui.label(
         RichText::new(
-            "Paste a public Google Drive folder link (or ID). Images are auto-resized and deduplicated; deleting a photo from Drive keeps the local copy without re-importing.",
+            "Add one or more public Google Drive folder links (or IDs). Images are auto-resized and deduplicated; deleting a photo from Drive keeps the local copy without re-importing.",
         )
         .size(13.0)
         .color(TEXT_MUTED),
     );
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
+    // Add new link input + Keyboard toggle
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Public Folder Link / ID")
-                .size(15.0)
+            RichText::new("Add Public Folder Link / ID")
+                .size(14.0)
                 .strong()
                 .color(TEXT_PRIMARY),
         );
@@ -1356,31 +1362,31 @@ fn draw_tab_drive(
                     BG_CONTROL
                 },
                 96.0,
-                34.0,
+                32.0,
             ) {
                 ui_state.editing_gdrive_url = !ui_state.editing_gdrive_url;
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     Frame::none()
         .fill(Color32::from_rgb(20, 23, 30))
         .stroke(Stroke::new(1.0_f32, DIVIDER))
         .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .inner_margin(Margin::symmetric(10.0, 7.0))
         .show(ui, |ui| {
             ui.set_width(544.0);
-            let shown = if draft_cfg.gdrive_url.trim().is_empty() {
-                "Not set — tap Keyboard or set via the QR-code website"
+            let shown = if ui_state.gdrive_input.trim().is_empty() {
+                "Tap Keyboard to enter a link/ID, or paste via the QR-code website"
             } else {
-                draft_cfg.gdrive_url.as_str()
+                ui_state.gdrive_input.as_str()
             };
             ui.add(
                 egui::Label::new(
                     RichText::new(shown)
                         .size(13.0)
-                        .color(if draft_cfg.gdrive_url.trim().is_empty() {
+                        .color(if ui_state.gdrive_input.trim().is_empty() {
                             TEXT_MUTED
                         } else {
                             Color32::from_rgb(125, 211, 252)
@@ -1391,100 +1397,140 @@ fn draw_tab_drive(
         });
 
     if ui_state.editing_gdrive_url {
-        ui.add_space(8.0);
-        draw_url_keyboard(ui, &mut draft_cfg.gdrive_url, &mut ui_state.name_shift);
+        ui.add_space(6.0);
+        draw_url_keyboard(ui, &mut ui_state.gdrive_input, &mut ui_state.name_shift);
     }
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
+        if flat_btn(ui, "Add & Sync", BG_SELECTED, 130.0, 36.0)
+            && !ui_state.gdrive_input.trim().is_empty()
+        {
+            let url = ui_state.gdrive_input.trim().to_owned();
+            ui_state.gdrive_input.clear();
+            ui_state.editing_gdrive_url = false;
+            action = Some(UiAction::AddGDriveUrl(url));
+        }
+        ui.add_space(8.0);
         let test_lbl = if status.gdrive_status.syncing {
             "Syncing..."
         } else {
-            "Test & Sync Now"
+            "Sync All Now"
         };
-        if flat_btn(ui, test_lbl, BG_SELECTED, 170.0, 40.0) && !status.gdrive_status.syncing {
-            action = Some(UiAction::TestGDriveSync(draft_cfg.gdrive_url.clone()));
-        }
-        ui.add_space(8.0);
-        if flat_btn(ui, "Clear Link", BG_CONTROL, 110.0, 40.0) {
-            draft_cfg.gdrive_url.clear();
-            action = Some(UiAction::SetGDriveUrl(String::new()));
+        if flat_btn(ui, test_lbl, BG_CONTROL, 130.0, 36.0) && !status.gdrive_status.syncing {
+            action = Some(UiAction::TestGDriveSync);
         }
     });
 
     divider(ui);
 
+    // Overall status summary + backoff schedule
     let gs = status.gdrive_status;
-    let has_err = !gs.last_error.is_empty();
-    Frame::none()
-        .fill(if has_err {
-            Color32::from_rgba_unmultiplied(127, 29, 29, 130)
-        } else {
-            Color32::from_rgb(24, 28, 36)
-        })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if has_err {
-                Color32::from_rgb(248, 113, 113)
-            } else {
-                DIVIDER
-            },
-        ))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(12.0))
-        .show(ui, |ui| {
-            ui.set_width(544.0);
-            let title_line = if !gs.folder_name.is_empty() {
-                format!("Folder: {}", gs.folder_name)
-            } else if has_err {
-                "Link / Sync Issue".to_owned()
-            } else {
-                "Sync Status".to_owned()
-            };
-            ui.label(
-                RichText::new(title_line)
-                    .size(15.0)
-                    .strong()
-                    .color(if has_err {
-                        Color32::from_rgb(254, 202, 202)
-                    } else {
-                        TEXT_PRIMARY
-                    }),
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&gs.status_text)
-                        .size(13.0)
-                        .color(if has_err {
-                            Color32::from_rgb(254, 226, 226)
-                        } else {
-                            Color32::from_rgb(134, 239, 172)
-                        }),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            let next_lbl = crate::gdrive::format_interval(gs.next_interval_secs.max(60));
-            ui.label(
-                RichText::new(format!(
-                    "Images in folder: {}   •   Imported total: {}   •   Check interval: {} (backoff up to 3d)",
-                    gs.total_images_found, gs.total_imported_ever, next_lbl
-                ))
-                .size(12.0)
-                .color(TEXT_MUTED),
-            );
-        });
-
-    ui.add_space(8.0);
+    let next_lbl = crate::gdrive::format_interval(gs.next_interval_secs.max(60));
     ui.label(
         RichText::new(format!(
-            "Tip: You can also paste the Drive link from your phone at http://{}:{}",
-            status.local_ip, draft_cfg.web_port
+            "{}  •  Imported total: {}  •  Interval: {} (max 3d)",
+            gs.status_text, gs.total_imported_ever, next_lbl
         ))
         .size(12.0)
-        .color(TEXT_MUTED),
+        .color(if !gs.last_error.is_empty() {
+            Color32::from_rgb(254, 202, 202)
+        } else {
+            Color32::from_rgb(134, 239, 172)
+        }),
     );
+    ui.add_space(8.0);
+
+    // Scrollable list of configured Google Drive links with Delete buttons
+    if draft_cfg.gdrive_urls.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "No folders configured yet. You can also add folders from your phone at http://{}:{}",
+                status.local_ip, draft_cfg.web_port
+            ))
+            .size(13.0)
+            .color(TEXT_MUTED),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(if ui_state.editing_gdrive_url { 110.0 } else { 220.0 })
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut remove_idx: Option<usize> = None;
+                for (idx, url) in draft_cfg.gdrive_urls.iter().enumerate() {
+                    let link_st = gs.links.iter().find(|l| l.url == *url);
+                    let has_err = link_st.is_some_and(|l| !l.last_error.is_empty());
+                    Frame::none()
+                        .fill(if has_err {
+                            Color32::from_rgba_unmultiplied(127, 29, 29, 120)
+                        } else {
+                            Color32::from_rgb(24, 28, 36)
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if has_err {
+                                Color32::from_rgb(248, 113, 113)
+                            } else {
+                                DIVIDER
+                            },
+                        ))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(536.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let title = link_st
+                                        .filter(|l| !l.folder_name.is_empty())
+                                        .map(|l| l.folder_name.as_str())
+                                        .unwrap_or("Google Drive Folder");
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let short_url: String = url.chars().take(54).collect();
+                                    ui.label(
+                                        RichText::new(short_url).size(11.0).color(TEXT_MUTED),
+                                    );
+                                    if let Some(ls) = link_st
+                                        && !ls.status_text.is_empty()
+                                    {
+                                        ui.label(
+                                            RichText::new(&ls.status_text).size(12.0).color(
+                                                if has_err {
+                                                    Color32::from_rgb(254, 202, 202)
+                                                } else {
+                                                    Color32::from_rgb(134, 239, 172)
+                                                },
+                                            ),
+                                        );
+                                    }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if flat_btn(
+                                            ui,
+                                            "Delete",
+                                            Color32::from_rgb(153, 27, 27),
+                                            74.0,
+                                            32.0,
+                                        ) {
+                                            remove_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                if let Some(idx) = remove_idx {
+                    action = Some(UiAction::RemoveGDriveUrl(idx));
+                }
+            });
+    }
 
     action
 }

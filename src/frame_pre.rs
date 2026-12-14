@@ -72,14 +72,24 @@ impl FrameState {
                     self.draft_cfg.authorized_users = users;
                     self.cfg.save(config_dir);
                 }
-                webserver::WebEvent::UpdateGDriveUrl(url) => {
-                    alog(&format!("Web portal updated Google Drive URL: {url}"));
-                    self.cfg.gdrive_url = url.clone();
-                    self.draft_cfg.gdrive_url = url;
-                    self.cfg.save(config_dir);
-                    self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
-                    if !self.cfg.gdrive_url.trim().is_empty() {
+                webserver::WebEvent::AddGDriveUrl(url) => {
+                    let clean = url.trim().to_owned();
+                    if !clean.is_empty() && !self.cfg.gdrive_urls.iter().any(|u| u.trim() == clean) {
+                        alog(&format!("Web portal added Google Drive URL: {clean}"));
+                        self.cfg.gdrive_urls.push(clean);
+                        self.draft_cfg.gdrive_urls = self.cfg.gdrive_urls.clone();
+                        self.cfg.save(config_dir);
+                        self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
                         self.gdrive.trigger_now();
+                    }
+                }
+                webserver::WebEvent::RemoveGDriveUrl(idx) => {
+                    if idx < self.cfg.gdrive_urls.len() {
+                        let removed = self.cfg.gdrive_urls.remove(idx);
+                        alog(&format!("Web portal removed Google Drive URL: {removed}"));
+                        self.draft_cfg.gdrive_urls = self.cfg.gdrive_urls.clone();
+                        self.cfg.save(config_dir);
+                        self.gdrive.update(&self.cfg.gdrive_urls, &self.cfg.photo_dir);
                     }
                 }
                 webserver::WebEvent::TriggerGDriveSync => {

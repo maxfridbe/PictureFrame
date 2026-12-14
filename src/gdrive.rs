@@ -37,22 +37,39 @@ const GDRIVE_MAX_DIM: u32 = 2560;
 const GDRIVE_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+/// Per-link status snapshot for a configured Google Drive public folder.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct GDriveLinkStatus {
+    /// Original URL or folder ID.
+    pub url: String,
+    /// Parsed folder title from Google Drive (e.g. `"Gallery_fridberg"`).
+    pub folder_name: String,
+    /// Total image files seen in this folder on the last check.
+    pub total_images_found: usize,
+    /// Newly imported images from this folder during the last sync.
+    pub last_imported: usize,
+    /// Human-readable status summary for this folder.
+    pub status_text: String,
+    /// Last error message for this folder (empty if healthy).
+    pub last_error: String,
+}
+
 /// Live status snapshot rendered in Settings -> Drive and the Web Portal.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GDriveStatus {
     /// Whether a sync or test is currently running.
     pub syncing: bool,
-    /// Parsed folder title from Google Drive (e.g. `"Gallery_fridberg"`).
-    pub folder_name: String,
-    /// Total image files seen in the folder on the last successful check.
+    /// Per-link status snapshots matching `FrameConfig::gdrive_urls`.
+    pub links: Vec<GDriveLinkStatus>,
+    /// Total image files seen across all folders on the last successful check.
     pub total_images_found: usize,
-    /// Number of newly imported images during the last sync.
+    /// Number of newly imported images during the last sync across all folders.
     pub last_imported: usize,
     /// Total lifetime imported Google Drive file IDs in the dedup ledger.
     pub total_imported_ever: usize,
-    /// Human-readable status summary.
+    /// Human-readable overall status summary.
     pub status_text: String,
-    /// Last error message (empty if healthy).
+    /// Last error message (empty if all links are healthy).
     pub last_error: String,
     /// Consecutive error count (drives exponential error backoff).
     pub consecutive_errors: u32,
@@ -264,7 +281,7 @@ mod native {
     use std::time::{Duration, Instant};
 
     struct SharedConfig {
-        url: String,
+        urls: Vec<String>,
         photo_dir: String,
         config_dir: PathBuf,
         trigger_now: bool,
@@ -279,15 +296,25 @@ mod native {
 
     impl GDriveSync {
         /// Starts the background Google Drive sync worker.
-        pub fn start(url: String, photo_dir: String, config_dir: PathBuf) -> Self {
+        pub fn start(urls: Vec<String>, photo_dir: String, config_dir: PathBuf) -> Self {
             let (tx, rx) = mpsc::channel();
             let imported_count = load_imported_ids(&config_dir).len();
+            let has_links = urls.iter().any(|u| !u.trim().is_empty());
+            let initial_links: Vec<GDriveLinkStatus> = urls
+                .iter()
+                .map(|u| GDriveLinkStatus {
+                    url: u.clone(),
+                    status_text: "Waiting for first check...".to_owned(),
+                    ..Default::default()
+                })
+                .collect();
             let initial_status = GDriveStatus {
+                links: initial_links,
                 total_imported_ever: imported_count,
-                status_text: if url.trim().is_empty() {
-                    "Not configured".to_owned()
-                } else {
+                status_text: if has_links {
                     "Waiting for first check...".to_owned()
+                } else {
+                    "No Google Drive links configured".to_owned()
                 },
                 next_interval_secs: MIN_IDLE_BACKOFF_SECS,
                 ..Default::default()
@@ -295,10 +322,10 @@ mod native {
             let status = Arc::new(Mutex::new(initial_status));
             let shared = Arc::new((
                 Mutex::new(SharedConfig {
-                    url: url.clone(),
+                    urls,
                     photo_dir,
                     config_dir,
-                    trigger_now: !url.trim().is_empty(),
+                    trigger_now: has_links,
                 }),
                 Condvar::new(),
             ));
@@ -312,22 +339,37 @@ mod native {
             Self { shared, status, rx }
         }
 
-        /// Updates the configured Google Drive URL / photo directory.
-        pub fn update(&self, url: &str, photo_dir: &str) {
+        /// Updates the configured Google Drive URLs / photo directory.
+        pub fn update(&self, urls: &[String], photo_dir: &str) {
             let (lock, cvar) = &*self.shared;
             if let Ok(mut g) = lock.lock() {
-                let changed = g.url != url || g.photo_dir != photo_dir;
-                g.url = url.to_owned();
+                let changed = g.urls.as_slice() != urls || g.photo_dir != photo_dir;
+                g.urls = urls.to_vec();
                 g.photo_dir = photo_dir.to_owned();
-                if changed && !url.trim().is_empty() {
+                if let Ok(mut st) = self.status.lock() {
+                    // Keep existing status entries for retained URLs, add stubs for new ones.
+                    let mut next_links = Vec::with_capacity(urls.len());
+                    for u in urls {
+                        if let Some(existing) = st.links.iter().find(|l| l.url == *u) {
+                            next_links.push(existing.clone());
+                        } else {
+                            next_links.push(GDriveLinkStatus {
+                                url: u.clone(),
+                                status_text: "Queued for sync...".to_owned(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    st.links = next_links;
+                    if urls.is_empty() {
+                        st.status_text = "No Google Drive links configured".to_owned();
+                        st.last_error.clear();
+                        st.total_images_found = 0;
+                    }
+                }
+                if changed && !urls.is_empty() {
                     g.trigger_now = true;
                     cvar.notify_all();
-                } else if url.trim().is_empty()
-                    && let Ok(mut st) = self.status.lock()
-                {
-                    st.status_text = "Not configured".to_owned();
-                    st.last_error.clear();
-                    st.folder_name.clear();
                 }
             }
         }
@@ -366,7 +408,7 @@ mod native {
         std::thread::sleep(Duration::from_secs(6));
 
         loop {
-            let (url, photo_dir, config_dir, manual) = {
+            let (urls, photo_dir, config_dir, manual) = {
                 let (lock, cvar) = &*shared;
                 let mut g = match lock.lock() {
                     Ok(g) => g,
@@ -375,12 +417,12 @@ mod native {
                 loop {
                     if g.trigger_now {
                         g.trigger_now = false;
-                        break (g.url.clone(), g.photo_dir.clone(), g.config_dir.clone(), true);
+                        break (g.urls.clone(), g.photo_dir.clone(), g.config_dir.clone(), true);
                     }
-                    if !g.url.trim().is_empty() && last_run.elapsed() >= next_wait {
-                        break (g.url.clone(), g.photo_dir.clone(), g.config_dir.clone(), false);
+                    if !g.urls.is_empty() && last_run.elapsed() >= next_wait {
+                        break (g.urls.clone(), g.photo_dir.clone(), g.config_dir.clone(), false);
                     }
-                    let sleep_for = if g.url.trim().is_empty() {
+                    let sleep_for = if g.urls.is_empty() {
                         Duration::from_secs(60)
                     } else {
                         next_wait
@@ -399,10 +441,11 @@ mod native {
                 consecutive_errors = 0;
             }
 
-            if url.trim().is_empty() {
+            if urls.is_empty() {
                 if let Ok(mut st) = status.lock() {
                     st.syncing = false;
-                    st.status_text = "Not configured".to_owned();
+                    st.links.clear();
+                    st.status_text = "No Google Drive links configured".to_owned();
                     st.last_error.clear();
                 }
                 last_run = Instant::now();
@@ -411,61 +454,111 @@ mod native {
 
             if let Ok(mut st) = status.lock() {
                 st.syncing = true;
-                st.status_text = "Checking Google Drive folder...".to_owned();
+                st.status_text = format!("Checking {} Google Drive folder(s)...", urls.len());
             }
 
-            match run_sync_pass(&url, &photo_dir, &config_dir, &status, &tx) {
-                Ok((folder_name, total_images, newly_imported, total_ever)) => {
-                    consecutive_errors = 0;
-                    if newly_imported > 0 {
-                        empty_checks = 0;
-                    } else {
-                        empty_checks = empty_checks.saturating_add(1);
+            let mut link_results = Vec::with_capacity(urls.len());
+            let mut sum_images = 0usize;
+            let mut sum_imported = 0usize;
+            let mut total_ever = load_imported_ids(&config_dir).len();
+            let mut first_err = String::new();
+            let mut ok_count = 0usize;
+
+            for (idx, url) in urls.iter().enumerate() {
+                if let Ok(mut st) = status.lock() {
+                    st.status_text = format!("Checking folder {}/{}...", idx + 1, urls.len());
+                }
+                match run_sync_pass(url, &photo_dir, &config_dir, &status, &tx) {
+                    Ok((folder_name, total_images, newly_imported, ever)) => {
+                        ok_count += 1;
+                        sum_images += total_images;
+                        sum_imported += newly_imported;
+                        total_ever = ever;
+                        let msg = if newly_imported > 0 {
+                            format!("Imported {newly_imported} new ({total_images} images)")
+                        } else {
+                            format!("Up to date ({total_images} images)")
+                        };
+                        link_results.push(GDriveLinkStatus {
+                            url: url.clone(),
+                            folder_name,
+                            total_images_found: total_images,
+                            last_imported: newly_imported,
+                            status_text: msg,
+                            last_error: String::new(),
+                        });
                     }
-                    let interval_secs = next_idle_backoff_secs(empty_checks);
-                    next_wait = Duration::from_secs(interval_secs);
-                    let summary = if newly_imported > 0 {
-                        format!(
-                            "{folder_name}: imported {newly_imported} new ({total_images} images in folder, next check in {})",
-                            format_interval(interval_secs)
-                        )
-                    } else {
-                        format!(
-                            "{folder_name}: up to date ({total_images} images, next check in {})",
-                            format_interval(interval_secs)
-                        )
-                    };
-                    log::info!("Google Drive sync: {summary}");
-                    if let Ok(mut st) = status.lock() {
-                        st.syncing = false;
-                        st.folder_name = folder_name;
-                        st.total_images_found = total_images;
-                        st.last_imported = newly_imported;
-                        st.total_imported_ever = total_ever;
-                        st.status_text = summary;
-                        st.last_error.clear();
-                        st.consecutive_errors = 0;
-                        st.next_interval_secs = interval_secs;
+                    Err(err) => {
+                        if first_err.is_empty() {
+                            first_err = err.clone();
+                        }
+                        link_results.push(GDriveLinkStatus {
+                            url: url.clone(),
+                            folder_name: String::new(),
+                            total_images_found: 0,
+                            last_imported: 0,
+                            status_text: format!("Error: {err}"),
+                            last_error: err,
+                        });
                     }
                 }
-                Err(err) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    let interval_secs = next_error_backoff_secs(consecutive_errors);
-                    next_wait = Duration::from_secs(interval_secs);
-                    log::warn!(
-                        "Google Drive sync error (#{consecutive_errors}, retry in {}): {err}",
+            }
+
+            if ok_count == 0 && !first_err.is_empty() {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let interval_secs = next_error_backoff_secs(consecutive_errors);
+                next_wait = Duration::from_secs(interval_secs);
+                let summary = format!(
+                    "Error (retry in {}): {first_err}",
+                    format_interval(interval_secs)
+                );
+                log::warn!("Google Drive sync failed (#{consecutive_errors}): {first_err}");
+                if let Ok(mut st) = status.lock() {
+                    st.syncing = false;
+                    st.links = link_results;
+                    st.total_images_found = sum_images;
+                    st.last_imported = sum_imported;
+                    st.total_imported_ever = total_ever;
+                    st.last_error = first_err;
+                    st.consecutive_errors = consecutive_errors;
+                    st.next_interval_secs = interval_secs;
+                    st.status_text = summary;
+                }
+            } else {
+                consecutive_errors = 0;
+                if sum_imported > 0 {
+                    empty_checks = 0;
+                } else {
+                    empty_checks = empty_checks.saturating_add(1);
+                }
+                let interval_secs = next_idle_backoff_secs(empty_checks);
+                next_wait = Duration::from_secs(interval_secs);
+                let summary = if sum_imported > 0 {
+                    format!(
+                        "Synced {}/{} folder(s): +{sum_imported} new ({sum_images} images, next check in {})",
+                        ok_count,
+                        urls.len(),
                         format_interval(interval_secs)
-                    );
-                    if let Ok(mut st) = status.lock() {
-                        st.syncing = false;
-                        st.last_error = err.clone();
-                        st.consecutive_errors = consecutive_errors;
-                        st.next_interval_secs = interval_secs;
-                        st.status_text = format!(
-                            "Error (retry in {}): {err}",
-                            format_interval(interval_secs)
-                        );
-                    }
+                    )
+                } else {
+                    format!(
+                        "Synced {}/{} folder(s): up to date ({sum_images} images, next check in {})",
+                        ok_count,
+                        urls.len(),
+                        format_interval(interval_secs)
+                    )
+                };
+                log::info!("Google Drive sync: {summary}");
+                if let Ok(mut st) = status.lock() {
+                    st.syncing = false;
+                    st.links = link_results;
+                    st.total_images_found = sum_images;
+                    st.last_imported = sum_imported;
+                    st.total_imported_ever = total_ever;
+                    st.last_error = first_err;
+                    st.consecutive_errors = 0;
+                    st.next_interval_secs = interval_secs;
+                    st.status_text = summary;
                 }
             }
 
@@ -509,10 +602,8 @@ mod native {
 
         for (i, entry) in pending.into_iter().take(to_fetch).enumerate() {
             if let Ok(mut st) = status.lock() {
-                st.folder_name = folder_name.clone();
-                st.total_images_found = total_images;
                 st.status_text = format!(
-                    "Downloading {}/{} ({})...",
+                    "{folder_name}: downloading {}/{} ({})...",
                     i + 1,
                     to_fetch,
                     entry.name
@@ -641,10 +732,10 @@ pub struct GDriveSync;
 
 #[cfg(target_arch = "wasm32")]
 impl GDriveSync {
-    pub fn start(_url: String, _photo_dir: String, _config_dir: PathBuf) -> Self {
+    pub fn start(_urls: Vec<String>, _photo_dir: String, _config_dir: PathBuf) -> Self {
         Self
     }
-    pub fn update(&self, _url: &str, _photo_dir: &str) {}
+    pub fn update(&self, _urls: &[String], _photo_dir: &str) {}
     pub fn trigger_now(&self) {}
     pub fn status(&self) -> GDriveStatus {
         GDriveStatus {
