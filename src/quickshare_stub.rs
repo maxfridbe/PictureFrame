@@ -30,6 +30,8 @@ pub struct PendingQuickShare {
 /// Live conversion progress (never produced on web).
 #[derive(Debug, Clone)]
 pub struct ConversionStatus {
+    /// Sender device name (e.g. `"Max's S24"`).
+    pub sender_name: String,
     /// File being converted.
     pub filename: String,
     /// Human-readable step label.
@@ -47,13 +49,20 @@ pub struct ConversionStatus {
 #[allow(dead_code)]
 pub enum QuickShareEvent {
     /// An optimized JPEG photo was saved into the photo directory and is ready to display.
-    PhotoReceived(PathBuf),
+    PhotoReceived {
+        /// Saved JPEG path.
+        path: PathBuf,
+        /// Sender device name.
+        sender_name: String,
+    },
     /// One or more `.ics` calendar events were imported into `widgets.json`.
     CalendarUpdated {
         /// Number of events added.
         added: usize,
         /// The imported events.
         events: Vec<UpcomingItem>,
+        /// Sender device name.
+        sender_name: String,
     },
 }
 

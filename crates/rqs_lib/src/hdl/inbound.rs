@@ -858,6 +858,11 @@ impl InboundRequest {
                     info!("New destination: {:?}", dest);
                 }
 
+                let saved_name = dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_else(|| file.name())
+                    .to_owned();
                 let info = InternalFileInfo {
                     payload_id: file.payload_id(),
                     file_url: dest,
@@ -867,7 +872,7 @@ impl InboundRequest {
                 };
                 total_bytes += info.total_size as u64;
                 self.state.transferred_files.insert(file.payload_id(), info);
-                files_name.push(file.name().to_owned());
+                files_name.push(saved_name);
             }
 
             let metadata = TransferMetadata {

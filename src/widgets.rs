@@ -2782,8 +2782,13 @@ fn draw_converting_banner(ctx: &egui::Context, conv: &ConversionStatus) {
                             );
                         });
                         ui.add_space(4.0);
+                        let sub = if conv.sender_name.is_empty() {
+                            conv.filename.clone()
+                        } else {
+                            format!("From {}  •  {}", conv.sender_name, conv.filename)
+                        };
                         ui.label(
-                            RichText::new(&conv.filename)
+                            RichText::new(sub)
                                 .size(13.0)
                                 .color(Color32::from_rgb(154, 162, 176)),
                         );

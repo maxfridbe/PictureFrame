@@ -5,11 +5,12 @@
 //! incoming transfers, converts received photos (including `.heic`) to 2x-display
 //! optimized JPEGs while discarding oversized originals, and imports `.ics` calendar files.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use image::imageops::FilterType;
@@ -38,6 +39,7 @@ pub struct PendingQuickShare {
 /// Live progress state while converting/optimizing a received Quick Share photo.
 #[derive(Debug, Clone)]
 pub struct ConversionStatus {
+    pub sender_name: String,
     pub filename: String,
     pub step_label: String,
     pub progress: f32,
@@ -49,12 +51,163 @@ pub struct ConversionStatus {
 #[derive(Debug, Clone)]
 pub enum QuickShareEvent {
     /// An optimized JPEG photo was saved into the photo directory and is ready to display.
-    PhotoReceived(PathBuf),
+    PhotoReceived {
+        path: PathBuf,
+        sender_name: String,
+    },
     /// One or more `.ics` calendar events were imported into `widgets.json`.
     CalendarUpdated {
         added: usize,
         events: Vec<UpcomingItem>,
+        sender_name: String,
     },
+}
+
+/// One queued file waiting to be converted/imported by the serial worker.
+#[derive(Debug, Clone)]
+struct ConversionJob {
+    sender_name: String,
+    filename: String,
+    base_dir: PathBuf,
+}
+
+/// Shared FIFO conversion queue supporting concurrent additions from multiple phones.
+#[derive(Default)]
+struct ConversionQueueInner {
+    items: VecDeque<ConversionJob>,
+    completed_in_batch: usize,
+    total_in_batch: usize,
+    active: bool,
+}
+
+struct ConversionQueue {
+    inner: Mutex<ConversionQueueInner>,
+    cv: Condvar,
+}
+
+impl ConversionQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ConversionQueueInner::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Appends a batch of received files from `sender_name` into the shared conversion queue.
+    fn enqueue_batch(&self, sender_name: String, files: Vec<String>, base_dir: PathBuf) {
+        if files.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            if !g.active && g.items.is_empty() {
+                g.completed_in_batch = 0;
+                g.total_in_batch = 0;
+            }
+            for filename in files {
+                g.items.push_back(ConversionJob {
+                    sender_name: sender_name.clone(),
+                    filename,
+                    base_dir: base_dir.clone(),
+                });
+                g.total_in_batch += 1;
+            }
+            self.cv.notify_one();
+        }
+    }
+
+    /// Pops the next queued job along with `(1-based index, current total)`, blocking until available.
+    fn pop_blocking(&self) -> (ConversionJob, usize, usize) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.items.pop_front() {
+                g.active = true;
+                let idx = g.completed_in_batch + 1;
+                let total = g.total_in_batch.max(idx);
+                return (job, idx, total);
+            }
+            g.active = false;
+            g.completed_in_batch = 0;
+            g.total_in_batch = 0;
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Marks the active job finished and returns `(still_has_work, current_total)`.
+    fn finish_one(&self) -> (bool, usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.completed_in_batch += 1;
+            let has_more = !g.items.is_empty();
+            if !has_more {
+                g.active = false;
+                g.completed_in_batch = 0;
+                g.total_in_batch = 0;
+            }
+            (has_more, g.total_in_batch)
+        } else {
+            (false, 0)
+        }
+    }
+
+    /// Reads the live total count in the current batch (increases dynamically if another phone finishes).
+    fn live_total(&self, fallback: usize) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.total_in_batch.max(fallback))
+            .unwrap_or(fallback)
+    }
+}
+
+/// Concurrent transfer tracker keyed by Quick Share connection `id`.
+#[derive(Default)]
+struct TransferTracker {
+    active: Vec<PendingQuickShare>,
+}
+
+impl TransferTracker {
+    fn upsert(&mut self, item: PendingQuickShare) {
+        if let Some(existing) = self.active.iter_mut().find(|p| p.id == item.id) {
+            *existing = item;
+        } else {
+            self.active.push(item);
+        }
+    }
+
+    fn update_progress(&mut self, id: &str, ack_bytes: u64, total_bytes: u64) {
+        if let Some(p) = self.active.iter_mut().find(|p| p.id == id) {
+            p.receiving = true;
+            p.ack_bytes = ack_bytes;
+            if total_bytes > 0 {
+                p.total_bytes = total_bytes;
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<PendingQuickShare> {
+        let pos = self.active.iter().position(|p| p.id == id)?;
+        Some(self.active.remove(pos))
+    }
+
+    /// Returns the most urgent transfer for UI display: any transfer awaiting
+    /// manual user consent first, otherwise the first active receiving transfer.
+    fn front_for_ui(&self) -> Option<PendingQuickShare> {
+        let chosen = self
+            .active
+            .iter()
+            .find(|p| !p.receiving)
+            .or_else(|| self.active.first())?
+            .clone();
+        if self.active.len() > 1 {
+            let mut labeled = chosen;
+            labeled.sender_name = format!(
+                "{} (+{} more)",
+                labeled.sender_name,
+                self.active.len() - 1
+            );
+            Some(labeled)
+        } else {
+            Some(chosen)
+        }
+    }
 }
 
 enum ControlMsg {
@@ -65,7 +218,7 @@ enum ControlMsg {
 /// Handle to the background Quick Share receiver thread.
 pub struct QuickShareService {
     auto_accept: Arc<AtomicBool>,
-    pending: Arc<Mutex<Option<PendingQuickShare>>>,
+    transfers: Arc<Mutex<TransferTracker>>,
     converting: Arc<Mutex<Option<ConversionStatus>>>,
     photo_dir: Arc<Mutex<PathBuf>>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ControlMsg>,
@@ -81,8 +234,9 @@ impl QuickShareService {
         photo_dir: String,
     ) -> Self {
         let auto_accept_flag = Arc::new(AtomicBool::new(auto_accept));
-        let pending = Arc::new(Mutex::new(None));
+        let transfers = Arc::new(Mutex::new(TransferTracker::default()));
         let converting = Arc::new(Mutex::new(None));
+        let conv_queue = ConversionQueue::new();
         let photo_dir_path = PathBuf::from(&photo_dir);
         let photo_dir_arc = Arc::new(Mutex::new(photo_dir_path.clone()));
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -91,9 +245,19 @@ impl QuickShareService {
         rqs_lib::set_device_name(device_name);
         rqs_lib::set_download_path(Some(photo_dir_path.clone()));
 
+        // Dedicated serial conversion worker so concurrent transfers queue cleanly
+        // without fighting over CPU/RAM or overwriting each other's progress.
+        {
+            let queue_worker = Arc::clone(&conv_queue);
+            let conv_slot = Arc::clone(&converting);
+            let tx_worker = event_tx.clone();
+            let _ = thread::Builder::new()
+                .name("qs-converter".to_owned())
+                .spawn(move || conversion_worker_loop(queue_worker, conv_slot, tx_worker));
+        }
+
         let auto_bg = Arc::clone(&auto_accept_flag);
-        let pending_bg = Arc::clone(&pending);
-        let converting_bg = Arc::clone(&converting);
+        let transfers_bg = Arc::clone(&transfers);
         let dir_bg = Arc::clone(&photo_dir_arc);
 
         let _ = thread::Builder::new()
@@ -114,17 +278,16 @@ impl QuickShareService {
                     enabled,
                     photo_dir_path,
                     auto_bg,
-                    pending_bg,
-                    converting_bg,
+                    transfers_bg,
+                    conv_queue,
                     dir_bg,
                     ctrl_rx,
-                    event_tx,
                 ));
             });
 
         Self {
             auto_accept: auto_accept_flag,
-            pending,
+            transfers,
             converting,
             photo_dir: photo_dir_arc,
             ctrl_tx,
@@ -146,7 +309,7 @@ impl QuickShareService {
 
     /// Returns the active incoming Quick Share transfer (consent prompt or active download).
     pub fn pending(&self) -> Option<PendingQuickShare> {
-        self.pending.lock().ok().and_then(|g| g.clone())
+        self.transfers.lock().ok().and_then(|g| g.front_for_ui())
     }
 
     /// Returns live conversion progress while an incoming photo is being decoded/optimized.
@@ -157,9 +320,10 @@ impl QuickShareService {
     /// Accepts or declines the incoming transfer with the given `id`.
     pub fn respond(&self, id: String, accept: bool) {
         if !accept
-            && let Ok(mut guard) = self.pending.lock() {
-                *guard = None;
-            }
+            && let Ok(mut guard) = self.transfers.lock()
+        {
+            guard.remove(&id);
+        }
         let _ = self.ctrl_tx.send(ControlMsg::Respond { id, accept });
     }
 
@@ -174,11 +338,10 @@ async fn run_quickshare(
     enabled: bool,
     initial_dir: PathBuf,
     auto_accept: Arc<AtomicBool>,
-    pending: Arc<Mutex<Option<PendingQuickShare>>>,
-    converting: Arc<Mutex<Option<ConversionStatus>>>,
+    transfers: Arc<Mutex<TransferTracker>>,
+    conv_queue: Arc<ConversionQueue>,
     photo_dir: Arc<Mutex<PathBuf>>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
-    event_tx: Sender<QuickShareEvent>,
 ) {
     let vis = if enabled {
         Visibility::Visible
@@ -200,16 +363,12 @@ async fn run_quickshare(
         }
     }
 
-    let user_enabled = Arc::new(AtomicBool::new(enabled));
     loop {
         tokio::select! {
             ctrl = ctrl_rx.recv() => {
                 match ctrl {
                     Some(ControlMsg::SetVisibility(vis_on)) => {
-                        user_enabled.store(vis_on, Ordering::Relaxed);
-                        let is_busy = pending.lock().ok().is_some_and(|g| g.is_some())
-                            || converting.lock().ok().is_some_and(|g| g.is_some());
-                        let new_vis = if vis_on && !is_busy {
+                        let new_vis = if vis_on {
                             Visibility::Visible
                         } else {
                             Visibility::Invisible
@@ -220,10 +379,6 @@ async fn run_quickshare(
                     }
                     Some(ControlMsg::Respond { id, accept }) => {
                         send_consent(&msg_tx, id, accept);
-                        if !accept && user_enabled.load(Ordering::Relaxed)
-                            && let Ok(guard) = vis_tx.lock() {
-                                let _ = guard.send(Visibility::Visible);
-                            }
                     }
                     None => break,
                 }
@@ -234,13 +389,10 @@ async fn run_quickshare(
                         handle_channel_message(
                             msg,
                             &msg_tx,
-                            &vis_tx,
-                            &user_enabled,
                             &auto_accept,
-                            &pending,
-                            &converting,
+                            &transfers,
+                            &conv_queue,
                             &photo_dir,
-                            &event_tx,
                         );
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -269,17 +421,13 @@ fn send_consent(msg_tx: &broadcast::Sender<ChannelMessage>, id: String, accept: 
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_channel_message(
     msg: ChannelMessage,
     msg_tx: &broadcast::Sender<ChannelMessage>,
-    vis_tx: &Arc<Mutex<tokio::sync::watch::Sender<Visibility>>>,
-    user_enabled: &Arc<AtomicBool>,
     auto_accept: &Arc<AtomicBool>,
-    pending: &Arc<Mutex<Option<PendingQuickShare>>>,
-    converting: &Arc<Mutex<Option<ConversionStatus>>>,
+    transfers: &Arc<Mutex<TransferTracker>>,
+    conv_queue: &Arc<ConversionQueue>,
     photo_dir: &Arc<Mutex<PathBuf>>,
-    event_tx: &Sender<QuickShareEvent>,
 ) {
     if msg.direction != ChannelDirection::LibToFront {
         return;
@@ -293,10 +441,7 @@ fn handle_channel_message(
 
     match state {
         State::WaitingForUserConsent => {
-            // Hide mDNS while busy so a second transfer isn't initiated concurrently.
-            if let Ok(guard) = vis_tx.lock() {
-                let _ = guard.send(Visibility::Invisible);
-            }
+            // Keep mDNS visible so additional phones can connect and queue concurrently.
             let meta = msg.meta.unwrap_or_default();
             let sender_name = meta
                 .source
@@ -309,8 +454,8 @@ fn handle_channel_message(
             let total_bytes = meta.total_bytes;
 
             let auto = auto_accept.load(Ordering::Relaxed);
-            if let Ok(mut guard) = pending.lock() {
-                *guard = Some(PendingQuickShare {
+            if let Ok(mut guard) = transfers.lock() {
+                guard.upsert(PendingQuickShare {
                     id: msg.id.clone(),
                     sender_name: sender_name.clone(),
                     pin_code: pin_code.clone(),
@@ -339,29 +484,23 @@ fn handle_channel_message(
         }
         State::ReceivingFiles => {
             if let Some(meta) = msg.meta
-                && let Ok(mut guard) = pending.lock()
-                    && let Some(ref mut p) = *guard {
-                        p.receiving = true;
-                        p.ack_bytes = meta.ack_bytes;
-                        if meta.total_bytes > 0 {
-                            p.total_bytes = meta.total_bytes;
-                        }
-                    }
+                && let Ok(mut guard) = transfers.lock()
+            {
+                guard.update_progress(&msg.id, meta.ack_bytes, meta.total_bytes);
+            }
         }
         State::Finished => {
+            let removed = transfers.lock().ok().and_then(|mut g| g.remove(&msg.id));
+            let sender_name = removed
+                .as_ref()
+                .map(|p| p.sender_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Android Device".to_owned());
             let received_files = msg
                 .meta
                 .and_then(|m| m.files)
-                .or_else(|| {
-                    pending
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|p| p.files.clone()))
-                })
+                .or_else(|| removed.map(|p| p.files))
                 .unwrap_or_default();
-            if let Ok(mut guard) = pending.lock() {
-                *guard = None;
-            }
 
             let base_dir = photo_dir
                 .lock()
@@ -369,42 +508,18 @@ fn handle_channel_message(
                 .map(|g| g.clone())
                 .unwrap_or_else(|| PathBuf::from("/sdcard/Pictures"));
 
-            let conv_slot = Arc::clone(converting);
-            let vis_clone = Arc::clone(vis_tx);
-            let enabled_clone = Arc::clone(user_enabled);
-            let tx_clone = event_tx.clone();
-
-            let _ = thread::Builder::new()
-                .name("qs-postprocess".to_owned())
-                .spawn(move || {
-                    process_received_files(
-                        received_files,
-                        &base_dir,
-                        &conv_slot,
-                        &tx_clone,
-                    );
-                    if let Ok(mut g) = conv_slot.lock() {
-                        *g = None;
-                    }
-                    if enabled_clone.load(Ordering::Relaxed)
-                        && let Ok(guard) = vis_clone.lock() {
-                            let _ = guard.send(Visibility::Visible);
-                        }
-                });
+            conv_queue.enqueue_batch(sender_name, received_files, base_dir);
         }
         State::Disconnected | State::Rejected | State::Cancelled => {
-            let partial_files = pending
-                .lock()
-                .ok()
-                .and_then(|mut g| {
-                    if g.as_ref().is_some_and(|p| p.id == msg.id) {
-                        g.take().map(|p| p.files)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-
+            let removed = transfers.lock().ok().and_then(|mut g| g.remove(&msg.id));
+            let Some(removed) = removed else {
+                return;
+            };
+            let sender_name = if removed.sender_name.is_empty() {
+                "Android Device".to_owned()
+            } else {
+                removed.sender_name
+            };
             let base_dir = photo_dir
                 .lock()
                 .ok()
@@ -414,7 +529,7 @@ fn handle_channel_message(
             // Keep any non-empty files that finished before the peer closed the socket,
             // and only delete 0-byte empty stubs.
             let mut completed_files = Vec::new();
-            for fname in partial_files {
+            for fname in removed.files {
                 let p = base_dir.join(&fname);
                 if let Ok(meta) = fs::metadata(&p) {
                     if meta.len() == 0 {
@@ -427,109 +542,136 @@ fn handle_channel_message(
 
             if !completed_files.is_empty() {
                 log::info!(
-                    "Quick Share peer closed after sending {} file(s); processing them",
+                    "Quick Share peer {} closed after sending {} file(s); queueing them",
+                    sender_name,
                     completed_files.len()
                 );
-                let conv_slot = Arc::clone(converting);
-                let vis_clone = Arc::clone(vis_tx);
-                let enabled_clone = Arc::clone(user_enabled);
-                let tx_clone = event_tx.clone();
-                let _ = thread::Builder::new()
-                    .name("qs-postprocess".to_owned())
-                    .spawn(move || {
-                        process_received_files(
-                            completed_files,
-                            &base_dir,
-                            &conv_slot,
-                            &tx_clone,
-                        );
-                        if let Ok(mut g) = conv_slot.lock() {
-                            *g = None;
-                        }
-                        if enabled_clone.load(Ordering::Relaxed)
-                            && let Ok(guard) = vis_clone.lock() {
-                                let _ = guard.send(Visibility::Visible);
-                            }
-                    });
-            } else if user_enabled.load(Ordering::Relaxed)
-                && let Ok(guard) = vis_tx.lock() {
-                    let _ = guard.send(Visibility::Visible);
-                }
+                conv_queue.enqueue_batch(sender_name, completed_files, base_dir);
+            }
         }
         _ => {}
     }
 }
 
-/// Processes received Quick Share files: imports `.ics` calendar files and converts
+/// Serial conversion worker loop: processes queued files from all concurrent
+/// Quick Share senders one at a time, updating live `(index, total)` progress.
+fn conversion_worker_loop(
+    queue: Arc<ConversionQueue>,
+    conv_slot: Arc<Mutex<Option<ConversionStatus>>>,
+    event_tx: Sender<QuickShareEvent>,
+) {
+    loop {
+        let (job, idx, initial_total) = queue.pop_blocking();
+        process_single_file(&job, idx, initial_total, &queue, &conv_slot, &event_tx);
+        let (has_more, _) = queue.finish_one();
+        if !has_more
+            && let Ok(mut g) = conv_slot.lock()
+        {
+            *g = None;
+        }
+    }
+}
+
+/// Processes one received Quick Share file: imports `.ics` calendar files or converts
 /// images (`.heic`/`.jpg`/`.png`/etc.) to 2x-display optimized JPEGs, deleting originals.
-fn process_received_files(
-    files: Vec<String>,
-    base_dir: &Path,
+fn process_single_file(
+    job: &ConversionJob,
+    idx: usize,
+    initial_total: usize,
+    queue: &ConversionQueue,
     conv_slot: &Arc<Mutex<Option<ConversionStatus>>>,
     event_tx: &Sender<QuickShareEvent>,
 ) {
-    let total = files.len().max(1);
+    let fname = &job.filename;
+    let sender_name = &job.sender_name;
+    let base_dir = &job.base_dir;
+    let full_path = base_dir.join(fname);
+    if !full_path.is_file() {
+        return;
+    }
     let base_dir_str = base_dir.display().to_string();
+    let ext = full_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
 
-    for (idx, fname) in files.into_iter().enumerate() {
-        let full_path = base_dir.join(&fname);
-        if !full_path.is_file() {
-            continue;
-        }
-        let ext = full_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        // Check for .ics calendar invite
-        if ext == "ics"
-            || fs::read(&full_path)
-                .map(|b| webserver::is_ics_payload(&b))
-                .unwrap_or(false)
-        {
-            set_conv(conv_slot, &fname, "Importing calendar invite...", 0.5, idx + 1, total);
-            if let Ok(bytes) = fs::read(&full_path) {
-                let (added, events) = webserver::import_ics_into_feed(&base_dir_str, &bytes);
-                let _ = fs::remove_file(&full_path);
-                log::info!("Quick Share imported {added} calendar event(s) from {fname}");
-                let _ = event_tx.send(QuickShareEvent::CalendarUpdated { added, events });
-            }
-            continue;
-        }
-
-        // Convert photo to 2x-display JPEG and delete the oversized original.
+    // Check for .ics calendar invite
+    if ext == "ics"
+        || fs::read(&full_path)
+            .map(|b| webserver::is_ics_payload(&b))
+            .unwrap_or(false)
+    {
+        let total = queue.live_total(initial_total);
         set_conv(
             conv_slot,
-            &fname,
-            match ext.as_str() {
-                "heic" | "heif" | "hif" => "Decoding HEIC photo...",
-                "avif" => "Decoding AVIF photo...",
-                "dng" | "arw" | "cr2" | "nef" | "orf" | "raf" | "rw2" => "Extracting RAW photo...",
-                _ => "Decoding photo...",
-            },
-            0.20,
-            idx + 1,
+            sender_name,
+            fname,
+            "Importing calendar invite...",
+            0.5,
+            idx,
             total,
         );
+        if let Ok(bytes) = fs::read(&full_path) {
+            let (added, events) = webserver::import_ics_into_feed(&base_dir_str, &bytes);
+            let _ = fs::remove_file(&full_path);
+            log::info!(
+                "Quick Share from {sender_name} imported {added} calendar event(s) from {fname}"
+            );
+            let _ = event_tx.send(QuickShareEvent::CalendarUpdated {
+                added,
+                events,
+                sender_name: sender_name.clone(),
+            });
+        }
+        return;
+    }
 
-        match convert_photo_to_2x_jpeg(&full_path, base_dir, |step, prog| {
-            set_conv(conv_slot, &fname, step, prog, idx + 1, total);
-        }) {
-            Ok(out_path) => {
-                log::info!("Quick Share optimized {} -> {}", fname, out_path.display());
-                let _ = event_tx.send(QuickShareEvent::PhotoReceived(out_path));
-            }
-            Err(err) => {
-                log::warn!("Quick Share conversion failed for {fname}: {err}");
-                let _ = event_tx.send(QuickShareEvent::PhotoReceived(full_path));
-            }
+    // Convert photo to 2x-display JPEG and delete the oversized original.
+    let total = queue.live_total(initial_total);
+    set_conv(
+        conv_slot,
+        sender_name,
+        fname,
+        match ext.as_str() {
+            "heic" | "heif" | "hif" => "Decoding HEIC photo...",
+            "avif" => "Decoding AVIF photo...",
+            "dng" | "arw" | "cr2" | "nef" | "orf" | "raf" | "rw2" => "Extracting RAW photo...",
+            _ => "Decoding photo...",
+        },
+        0.20,
+        idx,
+        total,
+    );
+
+    match convert_photo_to_2x_jpeg(&full_path, base_dir, |step, prog| {
+        let live_total = queue.live_total(initial_total);
+        set_conv(conv_slot, sender_name, fname, step, prog, idx, live_total);
+    }) {
+        Ok(out_path) => {
+            log::info!(
+                "Quick Share from {sender_name} optimized {} -> {}",
+                fname,
+                out_path.display()
+            );
+            let _ = event_tx.send(QuickShareEvent::PhotoReceived {
+                path: out_path,
+                sender_name: sender_name.clone(),
+            });
+        }
+        Err(err) => {
+            log::warn!("Quick Share conversion failed for {fname}: {err}");
+            let _ = event_tx.send(QuickShareEvent::PhotoReceived {
+                path: full_path,
+                sender_name: sender_name.clone(),
+            });
         }
     }
 }
 
 fn set_conv(
     slot: &Arc<Mutex<Option<ConversionStatus>>>,
+    sender_name: &str,
     fname: &str,
     step: &str,
     progress: f32,
@@ -538,6 +680,7 @@ fn set_conv(
 ) {
     if let Ok(mut g) = slot.lock() {
         *g = Some(ConversionStatus {
+            sender_name: sender_name.to_owned(),
             filename: fname.to_owned(),
             step_label: step.to_owned(),
             progress,
@@ -588,4 +731,82 @@ fn convert_photo_to_2x_jpeg(
     }
     on_progress("Ready!", 1.0);
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_tracker_handles_two_concurrent_phones_without_clobbering() {
+        let mut tracker = TransferTracker::default();
+        tracker.upsert(PendingQuickShare {
+            id: "192.168.1.10:5001".to_owned(),
+            sender_name: "Phone A".to_owned(),
+            pin_code: "1234".to_owned(),
+            files: vec!["a1.jpg".to_owned()],
+            total_bytes: 1000,
+            ack_bytes: 0,
+            receiving: true,
+        });
+        tracker.upsert(PendingQuickShare {
+            id: "192.168.1.11:5002".to_owned(),
+            sender_name: "Phone B".to_owned(),
+            pin_code: "5678".to_owned(),
+            files: vec!["b1.jpg".to_owned()],
+            total_bytes: 2000,
+            ack_bytes: 0,
+            receiving: false,
+        });
+
+        // Manual consent prompt (Phone B) takes UI priority and notes "+1 more".
+        let ui = tracker.front_for_ui().expect("active transfer");
+        assert_eq!(ui.id, "192.168.1.11:5002");
+        assert!(ui.sender_name.contains("Phone B"));
+        assert!(ui.sender_name.contains("+1 more"));
+
+        // Progress for Phone A only updates Phone A.
+        tracker.update_progress("192.168.1.10:5001", 500, 1000);
+        // Finishing Phone A does NOT wipe Phone B.
+        let done_a = tracker.remove("192.168.1.10:5001").expect("Phone A");
+        assert_eq!(done_a.ack_bytes, 500);
+        let remaining = tracker.front_for_ui().expect("Phone B must still be tracked");
+        assert_eq!(remaining.id, "192.168.1.11:5002");
+        assert_eq!(remaining.sender_name, "Phone B");
+    }
+
+    #[test]
+    fn conversion_queue_merges_concurrent_batches_dynamically() {
+        let q = ConversionQueue::new();
+        q.enqueue_batch(
+            "Phone A".to_owned(),
+            vec!["a1.jpg".to_owned(), "a2.jpg".to_owned()],
+            PathBuf::from("/tmp"),
+        );
+        let (job1, idx1, total1) = q.pop_blocking();
+        assert_eq!(job1.sender_name, "Phone A");
+        assert_eq!(idx1, 1);
+        assert_eq!(total1, 2);
+
+        // Phone B finishes while Phone A's first photo is converting.
+        q.enqueue_batch(
+            "Phone B".to_owned(),
+            vec!["b1.jpg".to_owned()],
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(q.live_total(total1), 3);
+        let (has_more, _) = q.finish_one();
+        assert!(has_more);
+
+        let (job2, idx2, total2) = q.pop_blocking();
+        assert_eq!(job2.filename, "a2.jpg");
+        assert_eq!((idx2, total2), (2, 3));
+        assert!(q.finish_one().0);
+
+        let (job3, idx3, total3) = q.pop_blocking();
+        assert_eq!(job3.sender_name, "Phone B");
+        assert_eq!(job3.filename, "b1.jpg");
+        assert_eq!((idx3, total3), (3, 3));
+        assert!(!q.finish_one().0);
+    }
 }

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::Sender;
@@ -47,11 +47,12 @@ impl TcpServer {
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
-        let inbound_busy = Arc::new(AtomicBool::new(false));
-        struct BusyGuard(Arc<AtomicBool>);
-        impl Drop for BusyGuard {
+        const MAX_CONCURRENT_INBOUND: usize = 8;
+        let active_inbound = Arc::new(AtomicUsize::new(0));
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
@@ -72,18 +73,20 @@ impl TcpServer {
                 r = self.tcp_listener.accept() => {
                     match r {
                         Ok((socket, remote_addr)) => {
-                            if inbound_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                                info!("{INNER_NAME}: busy with active transfer, rejecting {remote_addr}");
+                            let prev = active_inbound.fetch_add(1, Ordering::SeqCst);
+                            if prev >= MAX_CONCURRENT_INBOUND {
+                                active_inbound.fetch_sub(1, Ordering::SeqCst);
+                                info!("{INNER_NAME}: reached max concurrent transfers ({MAX_CONCURRENT_INBOUND}), rejecting {remote_addr}");
                                 drop(socket);
                                 continue;
                             }
-                            trace!("{INNER_NAME}: new client: {remote_addr}");
+                            trace!("{INNER_NAME}: new client: {remote_addr} (active={})", prev + 1);
                             let esender = self.sender.clone();
                             let csender = self.sender.clone();
-                            let busy_flag = Arc::clone(&inbound_busy);
+                            let active_flag = Arc::clone(&active_inbound);
 
                             tokio::spawn(async move {
-                                let _guard = BusyGuard(busy_flag);
+                                let _guard = ActiveGuard(active_flag);
                                 let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
 
                                 loop {

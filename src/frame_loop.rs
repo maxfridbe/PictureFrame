@@ -138,11 +138,11 @@ impl FrameState {
                 }
             }
 
-        // Expire the 1-second translucent HUD toast (Pause/Play feedback).
+        // Expire the translucent HUD toast (2.6s total: 2.0s hold + 0.6s fade-out).
         if self
             .hud_toast
             .as_ref()
-            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(1))
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(2600))
         {
             self.hud_toast = None;
         }
@@ -255,8 +255,12 @@ impl FrameState {
                 }
                 if self.overlay_mode == crate::ui::OverlayMode::Hidden
                     && let Some((ref label, started)) = self.hud_toast {
-                        let frac =
-                            1.0 - (started.elapsed().as_secs_f32()).clamp(0.0, 1.0);
+                        let secs = started.elapsed().as_secs_f32();
+                        let frac = if secs <= 2.0 {
+                            1.0
+                        } else {
+                            (1.0 - (secs - 2.0) / 0.6).clamp(0.0, 1.0)
+                        };
                         let bg_a = (155.0 * frac) as u8;
                         let fg_a = (245.0 * frac) as u8;
                         egui::Area::new(egui::Id::new("hud_toast"))

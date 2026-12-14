@@ -78,9 +78,9 @@ impl FrameState {
         // Poll events from the embedded Android Quick Share receiver.
         while let Some(ev) = self.quickshare.try_recv() {
             match ev {
-                quickshare::QuickShareEvent::PhotoReceived(path) => {
+                quickshare::QuickShareEvent::PhotoReceived { path, sender_name } => {
                     alog(&format!(
-                        "Quick Share -> showing immediately: {}",
+                        "Quick Share from {sender_name} -> showing immediately: {}",
                         path.display()
                     ));
                     self.queue.insert_and_select(path);
@@ -105,10 +105,21 @@ impl FrameState {
                     self.swipe_anim = None;
                     self.fade_elapsed = 0.0;
                     self.need_curr_reload = true;
-                    self.hud_toast = Some(("Quick Share Received".to_owned(), Instant::now()));
+                    let toast = if sender_name.is_empty() {
+                        "Picture imported via Quick Share".to_owned()
+                    } else {
+                        format!("Picture from {sender_name} imported")
+                    };
+                    self.hud_toast = Some((toast, Instant::now()));
                 }
-                quickshare::QuickShareEvent::CalendarUpdated { added, events } => {
-                    alog(&format!("Quick Share imported {added} calendar event(s)"));
+                quickshare::QuickShareEvent::CalendarUpdated {
+                    added,
+                    events,
+                    sender_name,
+                } => {
+                    alog(&format!(
+                        "Quick Share from {sender_name} imported {added} calendar event(s)"
+                    ));
                     let first_ev = events.first().cloned();
                     self.widget_state.set_upcoming_events(events);
                     if added > 0
@@ -121,10 +132,12 @@ impl FrameState {
                                 &snap,
                             );
                         }
-                    self.hud_toast = Some((
-                        format!("Calendar +{added} event(s)"),
-                        Instant::now(),
-                    ));
+                    let toast = if sender_name.is_empty() {
+                        format!("Calendar +{added} event(s)")
+                    } else {
+                        format!("Calendar from {sender_name} (+{added})")
+                    };
+                    self.hud_toast = Some((toast, Instant::now()));
                 }
             }
         }
