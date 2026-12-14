@@ -991,23 +991,22 @@ fn draw_tab_slideshow(
     });
     ui.add_space(10.0);
 
-    // Order
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Order").size(16.0).color(TEXT_PRIMARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            pill_toggle(
-                ui,
-                "Sequential",
-                draft_cfg.order == OrderMode::Sequential,
-                || draft_cfg.order = OrderMode::Sequential,
-            );
-            pill_toggle(
-                ui,
-                "Shuffle",
-                draft_cfg.order == OrderMode::Shuffle,
-                || draft_cfg.order = OrderMode::Shuffle,
-            );
-        });
+    // Order (6 playback modes, preserving card-view swiping)
+    ui.label(RichText::new("Photo Order").size(16.0).color(TEXT_PRIMARY));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for (lbl, mode) in [
+            ("Daily Random", OrderMode::DailyRandom),
+            ("Hourly Random", OrderMode::HourlyRandom),
+            ("Constantly Random", OrderMode::ConstantlyRandom),
+            ("Date Taken", OrderMode::DateTaken),
+            ("Year by Year", OrderMode::YearByYearRandom),
+            ("Sequential", OrderMode::Sequential),
+        ] {
+            pill_toggle(ui, lbl, draft_cfg.order == mode, || {
+                draft_cfg.order = mode;
+            });
+        }
     });
 
     None

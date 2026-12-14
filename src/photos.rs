@@ -2,6 +2,7 @@
 
 //! Multi-format photo queue with 3-slot (prev/current/next) background decoding and EXIF metadata.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
@@ -16,9 +17,10 @@ use std::time::UNIX_EPOCH;
 use crate::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader};
+use rand::Rng;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 
@@ -123,6 +125,9 @@ pub fn web_store_remove(name: &str) {
     });
 }
 
+/// Maximum number of previously viewed photos kept behind `random_pos` in `ConstantlyRandom` mode.
+const MAX_RANDOM_BACK_CHAIN: usize = 10;
+
 /// Manages photo discovery, exact `current_idx`, and 3-slot asynchronous decoding.
 pub struct PhotoQueue {
     /// Ordered list of discovered photo paths.
@@ -131,6 +136,12 @@ pub struct PhotoQueue {
     current_idx: usize,
     /// Current playback order.
     order: OrderMode,
+    /// Active time-bucket seed for `DailyRandom` (YYYYMMDD) or `HourlyRandom` (YYYYMMDDHH).
+    time_bucket: u64,
+    /// Sliding history + lookahead chain used in `ConstantlyRandom` mode (up to 10 back-swipes).
+    random_chain: Vec<PathBuf>,
+    /// Active cursor inside `random_chain` when `order == OrderMode::ConstantlyRandom`.
+    random_pos: usize,
     /// Monotonic generation counter to invalidate stale decode jobs.
     generation: u64,
     /// Shared latest generation so the worker thread skips stale requests immediately.
@@ -172,6 +183,9 @@ impl PhotoQueue {
             paths: Vec::new(),
             current_idx: 0,
             order,
+            time_bucket: 0,
+            random_chain: Vec::new(),
+            random_pos: 0,
             generation: 1,
             latest_gen,
             tx: req_tx,
@@ -214,20 +228,135 @@ impl PhotoQueue {
             });
         }
         self.paths.sort();
-        if matches!(order, OrderMode::Shuffle) {
-            self.paths.shuffle(&mut thread_rng());
-        }
+        self.apply_ordering(current_time_bucket(order, Utc::now().timestamp() as f64, 0));
         log::info!(
-            "PhotoQueue scanned {} -> {} photos ({} hidden)",
+            "PhotoQueue scanned {} -> {} photos ({} hidden, order={:?})",
             photo_dir,
             self.paths.len(),
-            hidden.len()
+            hidden.len(),
+            self.order,
         );
+    }
+
+    /// Re-applies the active `OrderMode` to `self.paths` (used on rescan and daily/hourly rollover).
+    fn apply_ordering(&mut self, bucket: u64) {
+        self.time_bucket = bucket;
+        self.random_chain.clear();
+        self.random_pos = 0;
+        self.current_idx = 0;
+
+        if self.paths.is_empty() {
+            return;
+        }
+        match self.order {
+            OrderMode::Sequential => {
+                self.paths.sort();
+            }
+            OrderMode::DailyRandom | OrderMode::HourlyRandom => {
+                self.paths.sort();
+                deterministic_shuffle(&mut self.paths, bucket);
+            }
+            OrderMode::ConstantlyRandom => {
+                self.paths.sort();
+                self.init_random_chain();
+            }
+            OrderMode::DateTaken => {
+                sort_by_date_taken(&mut self.paths);
+            }
+            OrderMode::YearByYearRandom => {
+                order_year_by_year_random(&mut self.paths);
+            }
+        }
+    }
+
+    /// Checks whether the day (`DailyRandom`) or hour (`HourlyRandom`) rolled over and reshuffles.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn refresh_time_bucket_if_needed(&mut self, unix_secs: f64, tz_offset_hours: i32) -> bool {
+        if !matches!(self.order, OrderMode::DailyRandom | OrderMode::HourlyRandom)
+            || self.paths.len() <= 1
+        {
+            return false;
+        }
+        let bucket = current_time_bucket(self.order, unix_secs, tz_offset_hours);
+        if bucket != self.time_bucket {
+            let cur_path = self.current_path().map(Path::to_path_buf);
+            self.apply_ordering(bucket);
+            // Keep the currently visible photo at index 0 so the rollover never jolts mid-slide.
+            if let Some(cp) = cur_path
+                && let Some(pos) = self.paths.iter().position(|p| p == &cp)
+            {
+                self.paths.swap(0, pos);
+            }
+            self.bump_generation();
+            return true;
+        }
+        false
+    }
+
+    /// Picks a random path from `self.paths`, avoiding `avoid` whenever `paths.len() > 1`.
+    fn pick_random_path(&self, avoid: Option<&Path>) -> Option<PathBuf> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        if self.paths.len() == 1 {
+            return Some(self.paths[0].clone());
+        }
+        let mut rng = thread_rng();
+        for _ in 0..8 {
+            let cand = &self.paths[rng.gen_range(0..self.paths.len())];
+            if avoid.is_none_or(|a| a != cand.as_path()) {
+                return Some(cand.clone());
+            }
+        }
+        Some(self.paths[rng.gen_range(0..self.paths.len())].clone())
+    }
+
+    /// Initializes the `ConstantlyRandom` chain with `[curr, next]`.
+    fn init_random_chain(&mut self) {
+        self.random_chain.clear();
+        self.random_pos = 0;
+        if let Some(first) = self.pick_random_path(None) {
+            let second = self.pick_random_path(Some(&first));
+            self.random_chain.push(first);
+            if let Some(s) = second {
+                self.random_chain.push(s);
+            }
+        }
+    }
+
+    /// Ensures `random_chain` has at least one lookahead entry after `random_pos`.
+    fn ensure_random_next(&mut self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        if self.random_chain.is_empty() {
+            self.init_random_chain();
+            return;
+        }
+        if self.random_pos + 1 >= self.random_chain.len() {
+            let avoid = self.random_chain.get(self.random_pos).map(PathBuf::as_path);
+            if let Some(next) = self.pick_random_path(avoid) {
+                self.random_chain.push(next);
+            }
+        }
     }
 
     /// Inserts a newly uploaded photo at `current_idx` so it displays immediately.
     pub fn insert_and_select(&mut self, path: PathBuf) {
         self.bump_generation();
+        if self.order == OrderMode::ConstantlyRandom {
+            if !self.paths.iter().any(|p| p == &path) {
+                self.paths.push(path.clone());
+            }
+            if self.random_chain.is_empty() {
+                self.random_chain.push(path);
+                self.random_pos = 0;
+            } else {
+                self.random_chain.insert(self.random_pos, path);
+            }
+            self.ensure_random_next();
+            return;
+        }
         if let Some(pos) = self.paths.iter().position(|p| p == &path) {
             self.current_idx = pos;
         } else {
@@ -273,6 +402,14 @@ impl PhotoQueue {
         }
         self.paths
             .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
+        self.random_chain
+            .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
+        if !self.random_chain.is_empty() {
+            self.random_pos = self.random_pos.min(self.random_chain.len() - 1);
+            self.ensure_random_next();
+        } else {
+            self.random_pos = 0;
+        }
         if !self.paths.is_empty() {
             self.current_idx %= self.paths.len();
         } else {
@@ -286,6 +423,14 @@ impl PhotoQueue {
         self.bump_generation();
         self.paths
             .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
+        self.random_chain
+            .retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(name));
+        if !self.random_chain.is_empty() {
+            self.random_pos = self.random_pos.min(self.random_chain.len() - 1);
+            self.ensure_random_next();
+        } else {
+            self.random_pos = 0;
+        }
         if !self.paths.is_empty() {
             self.current_idx %= self.paths.len();
         } else {
@@ -301,6 +446,9 @@ impl PhotoQueue {
     /// Returns the path of the currently selected photo, if any.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn current_path(&self) -> Option<&Path> {
+        if self.order == OrderMode::ConstantlyRandom {
+            return self.random_chain.get(self.random_pos).map(PathBuf::as_path);
+        }
         self.paths.get(self.current_idx).map(PathBuf::as_path)
     }
 
@@ -320,18 +468,49 @@ impl PhotoQueue {
         self.in_flight.is_some()
     }
 
-    /// Advances `current_idx` forward by one (wrapping around) and invalidates in-flight decodes.
+    /// Advances forward by one slide and invalidates in-flight decodes.
     pub fn advance_index(&mut self) {
         if self.paths.is_empty() {
+            return;
+        }
+        if self.order == OrderMode::ConstantlyRandom {
+            self.ensure_random_next();
+            if self.random_pos + 1 < self.random_chain.len() {
+                self.random_pos += 1;
+            }
+            self.ensure_random_next();
+            // Keep at most MAX_RANDOM_BACK_CHAIN (10) previous photos behind `random_pos`.
+            while self.random_pos > MAX_RANDOM_BACK_CHAIN {
+                self.random_chain.remove(0);
+                self.random_pos -= 1;
+            }
+            self.bump_generation();
             return;
         }
         self.current_idx = (self.current_idx + 1) % self.paths.len();
         self.bump_generation();
     }
 
-    /// Moves `current_idx` backward by one (wrapping around) and invalidates in-flight decodes.
+    /// Moves backward by one slide (walking the 10-photo chain in `ConstantlyRandom` mode).
     pub fn retreat_index(&mut self) {
         if self.paths.is_empty() {
+            return;
+        }
+        if self.order == OrderMode::ConstantlyRandom {
+            if self.random_pos > 0 {
+                self.random_pos -= 1;
+            } else {
+                let avoid = self.random_chain.first().map(PathBuf::as_path);
+                if let Some(prev) = self.pick_random_path(avoid) {
+                    self.random_chain.insert(0, prev);
+                    // Trim tail if chain grows beyond back-chain + lookahead.
+                    if self.random_chain.len() > MAX_RANDOM_BACK_CHAIN + 2 {
+                        self.random_chain.pop();
+                    }
+                }
+            }
+            self.ensure_random_next();
+            self.bump_generation();
             return;
         }
         let len = self.paths.len();
@@ -339,10 +518,29 @@ impl PhotoQueue {
         self.bump_generation();
     }
 
-    /// Requests decoding for the specified slide slot if no decode is currently in flight.
-    pub fn request_slot(&mut self, slot: DecodeSlot) {
-        if self.in_flight.is_some() || self.paths.is_empty() {
-            return;
+    /// Resolves the exact `PathBuf` for a given `DecodeSlot` (`Current`, `Next`, `Prev`).
+    fn slot_path(&mut self, slot: DecodeSlot) -> Option<PathBuf> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        if self.order == OrderMode::ConstantlyRandom {
+            self.ensure_random_next();
+            return match slot {
+                DecodeSlot::Current => self.random_chain.get(self.random_pos).cloned(),
+                DecodeSlot::Next => self
+                    .random_chain
+                    .get(self.random_pos + 1)
+                    .or_else(|| self.random_chain.get(self.random_pos))
+                    .cloned(),
+                DecodeSlot::Prev => {
+                    if self.random_pos > 0 {
+                        self.random_chain.get(self.random_pos - 1).cloned()
+                    } else {
+                        let avoid = self.random_chain.first().map(PathBuf::as_path);
+                        self.pick_random_path(avoid)
+                    }
+                }
+            };
         }
         let len = self.paths.len();
         let idx = match slot {
@@ -350,7 +548,17 @@ impl PhotoQueue {
             DecodeSlot::Next => (self.current_idx + 1) % len,
             DecodeSlot::Prev => (self.current_idx + len - 1) % len,
         };
-        let path = self.paths[idx].clone();
+        Some(self.paths[idx].clone())
+    }
+
+    /// Requests decoding for the specified slide slot if no decode is currently in flight.
+    pub fn request_slot(&mut self, slot: DecodeSlot) {
+        if self.in_flight.is_some() || self.paths.is_empty() {
+            return;
+        }
+        let Some(path) = self.slot_path(slot) else {
+            return;
+        };
         #[cfg(target_arch = "wasm32")]
         {
             // No worker thread on web: decode inline from the IndexedDB-backed
@@ -842,5 +1050,191 @@ fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
         7 => img.rotate270().fliph(),
         8 => img.rotate270(),
         _ => img,
+    }
+}
+
+/// Computes a deterministic integer seed for the current local day (`YYYYMMDD`) or hour (`YYYYMMDDHH`).
+fn current_time_bucket(order: OrderMode, unix_secs: f64, tz_offset_hours: i32) -> u64 {
+    let local_secs = unix_secs as i64 + (tz_offset_hours as i64) * 3600;
+    let dt = DateTime::<Utc>::from_timestamp(local_secs, 0).unwrap_or_else(Utc::now);
+    let day_key = (dt.year().max(0) as u64) * 10_000
+        + (dt.month() as u64) * 100
+        + (dt.day() as u64);
+    match order {
+        OrderMode::HourlyRandom => day_key * 100 + (dt.hour() as u64),
+        _ => day_key,
+    }
+}
+
+/// Deterministic SplitMix64 Fisher-Yates shuffle (identical ordering for a given day/hour seed).
+fn deterministic_shuffle<T>(slice: &mut [T], seed: u64) {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for i in (1..slice.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        slice.swap(i, j);
+    }
+}
+
+/// Fast best-effort capture date for sorting/grouping: filename YYYYMMDD -> EXIF -> file mtime.
+fn effective_photo_date(path: &Path) -> PhotoDate {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && let Some(d) = parse_date_from_filename(name)
+    {
+        return d;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let (_, Some(d), _) = read_exif_metadata(path) {
+            return d;
+        }
+        if let Some(d) = read_file_mtime_date(path) {
+            return d;
+        }
+    }
+    PhotoDate {
+        year: 0,
+        month: 0,
+        day: 0,
+    }
+}
+
+/// Sorts `paths` chronologically by capture date (oldest -> newest), breaking ties by filename.
+fn sort_by_date_taken(paths: &mut [PathBuf]) {
+    paths.sort_by_cached_key(|p| {
+        let d = effective_photo_date(p);
+        (d.year, d.month, d.day, p.clone())
+    });
+}
+
+/// Groups photos by capture year, shuffles within each year, and interleaves ascending year-by-year.
+fn order_year_by_year_random(paths: &mut Vec<PathBuf>) {
+    let mut by_year: BTreeMap<i32, Vec<PathBuf>> = BTreeMap::new();
+    for p in paths.drain(..) {
+        let year = effective_photo_date(&p).year;
+        by_year.entry(year).or_default().push(p);
+    }
+    let mut rng = thread_rng();
+    for bucket in by_year.values_mut() {
+        bucket.shuffle(&mut rng);
+    }
+    // Round-robin ascending by year: pick a random photo from Y, then Y+1, then Y+2, wrapping around.
+    let mut buckets: Vec<Vec<PathBuf>> = by_year.into_values().collect();
+    let mut remaining = true;
+    while remaining {
+        remaining = false;
+        for b in &mut buckets {
+            if let Some(p) = b.pop() {
+                paths.push(p);
+                if !b.is_empty() {
+                    remaining = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod order_tests {
+    use super::*;
+
+    fn test_queue(names: &[&str], order: OrderMode) -> PhotoQueue {
+        let (req_tx, _req_rx) = mpsc::channel::<DecodeRequest>();
+        let (_res_tx, res_rx) = mpsc::channel::<DecodeResponse>();
+        let mut q = PhotoQueue {
+            paths: names.iter().map(PathBuf::from).collect(),
+            current_idx: 0,
+            order,
+            time_bucket: 0,
+            random_chain: Vec::new(),
+            random_pos: 0,
+            generation: 1,
+            latest_gen: Arc::new(AtomicU64::new(1)),
+            tx: req_tx,
+            rx: res_rx,
+            in_flight: None,
+        };
+        q.apply_ordering(20261214);
+        q
+    }
+
+    #[test]
+    fn daily_and_hourly_random_are_deterministic_per_bucket() {
+        let mut a: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("img_{i:02}.jpg"))).collect();
+        let mut b = a.clone();
+        let mut c = a.clone();
+        deterministic_shuffle(&mut a, 20261214);
+        deterministic_shuffle(&mut b, 20261214);
+        deterministic_shuffle(&mut c, 20261215);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn date_taken_sorts_chronologically() {
+        let q = test_queue(
+            &[
+                "IMG_20250501_120000.jpg",
+                "IMG_20210315_090000.jpg",
+                "IMG_20231120_180000.jpg",
+            ],
+            OrderMode::DateTaken,
+        );
+        let names: Vec<&str> = q.paths.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IMG_20210315_090000.jpg",
+                "IMG_20231120_180000.jpg",
+                "IMG_20250501_120000.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn year_by_year_random_steps_up_through_years() {
+        let q = test_queue(
+            &[
+                "IMG_20200101_a.jpg",
+                "IMG_20200601_b.jpg",
+                "IMG_20210202_a.jpg",
+                "IMG_20220303_a.jpg",
+                "IMG_20220909_b.jpg",
+            ],
+            OrderMode::YearByYearRandom,
+        );
+        let years: Vec<i32> = q.paths.iter().map(|p| effective_photo_date(p).year).collect();
+        // First cycle must ascend 2020 -> 2021 -> 2022, then next cycle 2020 -> 2022.
+        assert_eq!(years, vec![2020, 2021, 2022, 2020, 2022]);
+    }
+
+    #[test]
+    fn constantly_random_preserves_last_10_back_swipe_chain() {
+        let names: Vec<String> = (0..30).map(|i| format!("photo_{i:02}.jpg")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut q = test_queue(&refs, OrderMode::ConstantlyRandom);
+
+        let mut seen = vec![q.current_path().unwrap().to_path_buf()];
+        for _ in 0..14 {
+            let expected_next = q.slot_path(DecodeSlot::Next).unwrap();
+            q.advance_index();
+            let cur = q.current_path().unwrap().to_path_buf();
+            // Pre-decoded Next slot MUST match the committed photo after advance!
+            assert_eq!(cur, expected_next);
+            seen.push(cur);
+        }
+        // Back-chain is capped at 10 previous photos behind current.
+        assert_eq!(q.random_pos, MAX_RANDOM_BACK_CHAIN);
+        for step in 1..=MAX_RANDOM_BACK_CHAIN {
+            q.retreat_index();
+            let expected = &seen[seen.len() - 1 - step];
+            assert_eq!(q.current_path().unwrap(), expected.as_path());
+        }
     }
 }

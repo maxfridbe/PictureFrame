@@ -255,6 +255,26 @@ impl FrameState {
                 }
             }
 
+        // Auto-reshuffle DailyRandom at local midnight or HourlyRandom on the hour.
+        let unix_secs = self.net_services.snapshot().ntp.now_unix_secs();
+        if self
+            .queue
+            .refresh_time_bucket_if_needed(unix_secs as f64, self.cfg.tz_offset_hours)
+        {
+            self.pending_next = None;
+            self.pending_prev = None;
+            if surface_ready
+                && let Some(g) = gfx.gl.as_ref()
+            {
+                if let Some(s) = self.next_slide.take() {
+                    s.destroy(g);
+                }
+                if let Some(s) = self.prev_slide.take() {
+                    s.destroy(g);
+                }
+            }
+        }
+
         // Keep prev, self.current, and next slots continuously pre-decoded in the background.
         if !self.queue.is_decoding() && !self.queue.is_empty() {
             if (self.current.is_none() || self.need_curr_reload) && self.pending_curr.is_none() {

@@ -96,8 +96,17 @@ impl MotionLevel {
 /// Queue playback order for scanned photos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderMode {
-    /// Randomized queue order without immediate repeats.
-    Shuffle,
+    /// Deterministic daily shuffle seeded by the current calendar date (default).
+    #[serde(alias = "Shuffle")]
+    DailyRandom,
+    /// Deterministic hourly shuffle seeded by the current calendar date and hour.
+    HourlyRandom,
+    /// Picks a fresh random photo each advance with a 10-photo back-swipe history chain.
+    ConstantlyRandom,
+    /// Chronological order by capture date (EXIF DateTimeOriginal / filename / mtime).
+    DateTaken,
+    /// Randomly picks a photo from year Y, then steps up year-by-year (Y+1, Y+2, ...).
+    YearByYearRandom,
     /// Alphabetical path order.
     Sequential,
 }
@@ -399,7 +408,7 @@ impl Default for FrameConfig {
             fit_mode: FitMode::Cover,
             motion: MotionLevel::Normal,
             motion_photos_enabled: true,
-            order: OrderMode::Shuffle,
+            order: OrderMode::DailyRandom,
             weather_lat: default_lat(),
             weather_lon: default_lon(),
             weather_zip: default_zip(),
