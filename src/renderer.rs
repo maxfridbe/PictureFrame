@@ -407,6 +407,7 @@ impl SlideRenderer {
     }
 
     /// Clears the screen to black and draws the outgoing/current slides with alpha blending.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         screen_w: i32,
@@ -416,6 +417,7 @@ impl SlideRenderer {
         fade_alpha: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        exact_fit: bool,
     ) {
         // SAFETY: `self.gl` is bound to a current GLES 2.0 context on this thread.
         unsafe {
@@ -432,6 +434,7 @@ impl SlideRenderer {
                         0.0,
                         total_slide_secs,
                         fit_mode,
+                        exact_fit,
                     );
                 }
             }
@@ -449,6 +452,7 @@ impl SlideRenderer {
                     0.0,
                     total_slide_secs,
                     fit_mode,
+                    exact_fit,
                 );
             }
 
@@ -468,6 +472,7 @@ impl SlideRenderer {
         offset_px: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        exact_fit: bool,
     ) {
         let gl = &self.gl;
         let sw = screen_w.max(1) as f32;
@@ -505,6 +510,7 @@ impl SlideRenderer {
                     shift_ndc,
                     total_slide_secs,
                     fit_mode,
+                    exact_fit,
                 );
             }
 
@@ -644,17 +650,25 @@ impl SlideRenderer {
         shift_ndc_x: f32,
         total_slide_secs: f32,
         fit_mode: FitMode,
+        exact_fit: bool,
     ) {
         let gl = &self.gl;
-        let t = (slide.elapsed / total_slide_secs.max(1.0)).clamp(0.0, 1.0);
-        let zoom = lerp(slide.motion.zoom_start, slide.motion.zoom_end, t);
-        let pan_x = lerp(slide.motion.pan_start[0], slide.motion.pan_end[0], t);
-        let pan_y = lerp(slide.motion.pan_start[1], slide.motion.pan_end[1], t);
+        let (zoom, pan_x, pan_y, eff_fit) = if exact_fit {
+            (1.0, 0.0, 0.0, FitMode::Contain)
+        } else {
+            let t = (slide.elapsed / total_slide_secs.max(1.0)).clamp(0.0, 1.0);
+            (
+                lerp(slide.motion.zoom_start, slide.motion.zoom_end, t),
+                lerp(slide.motion.pan_start[0], slide.motion.pan_end[0], t),
+                lerp(slide.motion.pan_start[1], slide.motion.pan_end[1], t),
+                fit_mode,
+            )
+        };
 
         let img_aspect = slide.width as f32 / slide.height.max(1) as f32;
         let scr_aspect = screen_w.max(1) as f32 / screen_h.max(1) as f32;
 
-        let (base_sx, base_sy) = match fit_mode {
+        let (base_sx, base_sy) = match eff_fit {
             FitMode::Cover => {
                 if img_aspect > scr_aspect {
                     (img_aspect / scr_aspect, 1.0)

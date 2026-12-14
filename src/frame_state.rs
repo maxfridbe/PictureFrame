@@ -84,6 +84,9 @@ pub(crate) struct FrameState {
     pub swipe_anim: Option<SwipeAnim>,
     pub need_curr_reload: bool,
     pub paused: bool,
+    /// Temporary fit-to-frame inspection mode triggered by pinching in on a photo;
+    /// pauses the slideshow and shows the entire uncropped image until tapped.
+    pub pinch_fit_active: bool,
     pub last_error: Option<String>,
 
     pub overlay_mode: OverlayMode,
@@ -95,6 +98,12 @@ pub(crate) struct FrameState {
     /// Android multi-touch pinch state; read/written only by `android_main`.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub prev_pinch_dist: Option<f32>,
+    /// Starting 2-finger distance for photo pinch-in-to-fit gesture.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub photo_pinch_start_dist: Option<f32>,
+    /// Suppresses single-finger tap/swipe until all fingers lift after a photo pinch.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub pinch_suppress_until_all_up: bool,
     /// Set by `android_main` (`PollEvent::Destroy`); checked only there.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub should_quit: bool,
@@ -183,6 +192,7 @@ impl FrameState {
             swipe_anim: None,
             need_curr_reload: false,
             paused: false,
+            pinch_fit_active: false,
             last_error: None,
             overlay_mode: OverlayMode::Hidden,
             hold: HoldDetector::default(),
@@ -191,6 +201,8 @@ impl FrameState {
             hud_toast: None,
             raw_input: egui::RawInput::default(),
             prev_pinch_dist: None,
+            photo_pinch_start_dist: None,
+            pinch_suppress_until_all_up: false,
             should_quit: false,
             start_time: Instant::now(),
             last_tick: Instant::now(),

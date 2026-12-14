@@ -82,6 +82,7 @@ impl FrameState {
                 offset_px,
                 self.cfg.slide_secs + self.cfg.transition_secs,
                 self.cfg.fit_mode,
+                self.pinch_fit_active,
             );
         } else {
             let fade_alpha = if self.outgoing.is_some() {
@@ -97,6 +98,7 @@ impl FrameState {
                 fade_alpha,
                 self.cfg.slide_secs + self.cfg.transition_secs,
                 self.cfg.fit_mode,
+                self.pinch_fit_active,
             );
         }
 
@@ -305,6 +307,36 @@ impl FrameState {
                                     });
                             });
                     }
+                if self.pinch_fit_active
+                    && self.overlay_mode == crate::ui::OverlayMode::Hidden
+                    && !inputs.modal_open
+                {
+                    egui::Area::new(egui::Id::new("pinch_fit_pill"))
+                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                        .constrain(false)
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgba_unmultiplied(10, 15, 25, 165))
+                                .rounding(egui::Rounding::same(18.0))
+                                .inner_margin(egui::Margin::symmetric(20.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{}  Fit to frame · Tap to resume",
+                                                icons::PAUSE
+                                            ))
+                                            .size(20.0)
+                                            .color(egui::Color32::from_rgba_unmultiplied(
+                                                235, 240, 250, 230,
+                                            )),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                });
+                        });
+                }
                 ui_action = draw_overlay(
                     ctx,
                     &mut self.overlay_mode,
@@ -468,6 +500,7 @@ impl FrameState {
                 match gev {
                     GestureEvent::SwipeLeft(dx) => {
                         crate::alog("Gesture: SwipeLeft -> Card Next");
+                        self.pinch_fit_active = false;
                         if self.next_slide.is_some() {
                             self.swipe_anim = Some(crate::frame_state::SwipeAnim {
                                 start_px: dx * ppp,
@@ -482,6 +515,7 @@ impl FrameState {
                     }
                     GestureEvent::SwipeRight(dx) => {
                         crate::alog("Gesture: SwipeRight -> Card Prev");
+                        self.pinch_fit_active = false;
                         if self.prev_slide.is_some() {
                             self.swipe_anim = Some(crate::frame_state::SwipeAnim {
                                 start_px: dx * ppp,
@@ -504,13 +538,20 @@ impl FrameState {
                         });
                     }
                     GestureEvent::Tap if !pointer_over_widget => {
-                        self.paused = !self.paused;
-                        let lbl = if self.paused {
-                            format!("{}  Paused", icons::PAUSE)
+                        if self.pinch_fit_active {
+                            self.pinch_fit_active = false;
+                            self.paused = false;
+                            self.hud_toast =
+                                Some((format!("{}  Playing", icons::PLAY), Instant::now()));
                         } else {
-                            format!("{}  Playing", icons::PLAY)
-                        };
-                        self.hud_toast = Some((lbl, Instant::now()));
+                            self.paused = !self.paused;
+                            let lbl = if self.paused {
+                                format!("{}  Paused", icons::PAUSE)
+                            } else {
+                                format!("{}  Playing", icons::PLAY)
+                            };
+                            self.hud_toast = Some((lbl, Instant::now()));
+                        }
                     }
                     GestureEvent::Tap => {}
                 }
@@ -529,7 +570,12 @@ impl FrameState {
     ) -> bool {
         match ui_action {
             UiAction::None | UiAction::Resume => {}
-            UiAction::TogglePause => self.paused = !self.paused,
+            UiAction::TogglePause => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    self.pinch_fit_active = false;
+                }
+            }
             UiAction::SetDisplayMode(dm) => {
                 self.cfg.display_mode = dm;
                 self.cfg.save(config_dir);

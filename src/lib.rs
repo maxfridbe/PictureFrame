@@ -566,16 +566,74 @@ pub fn android_main(app: AndroidApp) {
                     let pos = egui::pos2(x, y);
 
                     if st.overlay_mode == OverlayMode::Hidden && !modal_open {
-                        let phase = match action {
-                            MotionAction::Down => Some(pointer::PointerPhase::Down),
-                            MotionAction::Move => Some(pointer::PointerPhase::Move),
-                            MotionAction::Up => Some(pointer::PointerPhase::Up),
-                            MotionAction::Cancel => Some(pointer::PointerPhase::Cancel),
-                            _ => None,
-                        };
-                        if let Some(phase) = phase {
-                            if let Some(g) = st.on_pointer(phase, x, y, modal_open, logical_w) {
-                                pending_gesture = Some(g);
+                        if me.pointer_count() >= 2 {
+                            st.hold.cancel();
+                            st.pinch_suppress_until_all_up = true;
+                            let p0 = me.pointer_at_index(0);
+                            let p1 = me.pointer_at_index(1);
+                            let dist = ((p1.x() - p0.x()).hypot(p1.y() - p0.y())).max(1.0);
+                            match action {
+                                MotionAction::PointerDown => {
+                                    st.photo_pinch_start_dist = Some(dist);
+                                    st.raw_input.events.push(egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers: egui::Modifiers::NONE,
+                                    });
+                                }
+                                MotionAction::Move => {
+                                    let start = *st.photo_pinch_start_dist.get_or_insert(dist);
+                                    if start > 24.0 && dist <= start * 0.85 {
+                                        if !st.pinch_fit_active {
+                                            st.pinch_fit_active = true;
+                                            st.paused = true;
+                                            st.hud_toast = Some((
+                                                format!(
+                                                    "{}  Fit to frame · Tap to resume",
+                                                    icons::PAUSE
+                                                ),
+                                                crate::time::Instant::now(),
+                                            ));
+                                            alog("Gesture: Pinch-in -> Fit to frame & pause");
+                                        }
+                                    } else if st.pinch_fit_active
+                                        && start > 24.0
+                                        && dist >= start * 1.18
+                                    {
+                                        st.pinch_fit_active = false;
+                                        st.paused = false;
+                                        st.hud_toast = Some((
+                                            format!("{}  Playing", icons::PLAY),
+                                            crate::time::Instant::now(),
+                                        ));
+                                        alog("Gesture: Pinch-out -> Resume slideshow");
+                                    }
+                                }
+                                MotionAction::PointerUp
+                                | MotionAction::Up
+                                | MotionAction::Cancel => {
+                                    st.photo_pinch_start_dist = None;
+                                }
+                                _ => {}
+                            }
+                        } else if st.pinch_suppress_until_all_up {
+                            if matches!(action, MotionAction::Up | MotionAction::Cancel) {
+                                st.pinch_suppress_until_all_up = false;
+                                st.photo_pinch_start_dist = None;
+                            }
+                        } else {
+                            let phase = match action {
+                                MotionAction::Down => Some(pointer::PointerPhase::Down),
+                                MotionAction::Move => Some(pointer::PointerPhase::Move),
+                                MotionAction::Up => Some(pointer::PointerPhase::Up),
+                                MotionAction::Cancel => Some(pointer::PointerPhase::Cancel),
+                                _ => None,
+                            };
+                            if let Some(phase) = phase {
+                                if let Some(g) = st.on_pointer(phase, x, y, modal_open, logical_w) {
+                                    pending_gesture = Some(g);
+                                }
                             }
                         }
                     } else {
