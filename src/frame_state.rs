@@ -70,6 +70,10 @@ pub(crate) struct FrameState {
     pub next_slide: Option<Slide>,
     pub outgoing: Option<Slide>,
 
+    // Embedded Samsung/Pixel Motion Photo playback state.
+    pub motion_player: crate::motion_photo::MotionPlayer,
+    pub motion_slide: Option<Slide>,
+
     // Pending CPU-decoded buffers awaiting texture upload.
     pub pending_prev: Option<DecodedPhoto>,
     pub pending_curr: Option<DecodedPhoto>,
@@ -163,6 +167,8 @@ impl FrameState {
             current: None,
             next_slide: None,
             outgoing: None,
+            motion_player: crate::motion_photo::MotionPlayer::default(),
+            motion_slide: None,
             pending_prev: None,
             pending_curr: None,
             pending_next: None,

@@ -725,6 +725,11 @@ fn convert_photo_to_2x_jpeg(
         .save(&out_path)
         .map_err(|e| format!("save JPEG: {e}"))?;
 
+    // Preserve embedded Samsung/Pixel Motion Photo MP4 trailer alongside the optimized JPEG.
+    if crate::motion_photo::extract_and_save_companion_mp4(src_path, &out_path).is_some() {
+        on_progress("Saved Motion Photo clip...", 0.96);
+    }
+
     // Remove the oversized original so the frame's storage stays lean.
     if out_path != src_path {
         let _ = fs::remove_file(src_path);

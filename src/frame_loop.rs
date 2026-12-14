@@ -93,7 +93,7 @@ impl FrameState {
                 width,
                 height,
                 self.outgoing.as_ref(),
-                self.current.as_ref(),
+                self.motion_slide.as_ref().or(self.current.as_ref()),
                 fade_alpha,
                 self.cfg.slide_secs + self.cfg.transition_secs,
                 self.cfg.fit_mode,

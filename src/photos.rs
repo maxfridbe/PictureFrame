@@ -251,6 +251,7 @@ impl PhotoQueue {
         if let Some(path) = target {
             #[cfg(not(target_arch = "wasm32"))]
             if fs::remove_file(&path).is_ok() {
+                let _ = fs::remove_file(crate::motion_photo::companion_mp4_path(&path));
                 deleted = true;
             }
             #[cfg(target_arch = "wasm32")]
@@ -287,6 +288,12 @@ impl PhotoQueue {
     /// Returns the total number of queued photos.
     pub fn len(&self) -> usize {
         self.paths.len()
+    }
+
+    /// Returns the path of the currently selected photo, if any.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn current_path(&self) -> Option<&Path> {
+        self.paths.get(self.current_idx).map(PathBuf::as_path)
     }
 
     /// Index of the currently selected photo in `paths` (diagnostics/tests).

@@ -950,6 +950,24 @@ fn draw_tab_slideshow(
     });
     ui.add_space(10.0);
 
+    // Motion Photos (Samsung / Google Pixel embedded video clip)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Motion Photos")
+                .size(16.0)
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pill_toggle(ui, "Off", !draft_cfg.motion_photos_enabled, || {
+                draft_cfg.motion_photos_enabled = false;
+            });
+            pill_toggle(ui, "On", draft_cfg.motion_photos_enabled, || {
+                draft_cfg.motion_photos_enabled = true;
+            });
+        });
+    });
+    ui.add_space(10.0);
+
     // Order
     ui.horizontal(|ui| {
         ui.label(RichText::new("Order").size(16.0).color(TEXT_PRIMARY));

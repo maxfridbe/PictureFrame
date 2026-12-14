@@ -719,6 +719,16 @@ fn save_uploaded_photo(photo_dir: &str, bytes: &[u8], auto_fit: bool) -> Result<
         image::guess_format(bytes).map_err(|e| format!("Invalid image: {e}"))?;
         fs::write(&out_path, bytes).map_err(|e| format!("Write failed: {e}"))?;
     }
+    if let Some(mp4_bytes) = crate::motion_photo::extract_motion_photo_mp4(bytes) {
+        let mp4_path = crate::motion_photo::companion_mp4_path(&out_path);
+        if fs::write(&mp4_path, mp4_bytes).is_ok() {
+            log::info!(
+                "Web upload extracted Motion Photo clip ({} KB) -> {}",
+                mp4_bytes.len() / 1024,
+                mp4_path.display()
+            );
+        }
+    }
     log::info!("Web upload saved: {}", out_path.display());
     Ok(out_path)
 }

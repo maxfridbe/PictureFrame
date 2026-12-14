@@ -101,6 +101,8 @@ wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
+mp4 = "0.14"
+openh264 = "0.9"
 rand = "0.8"
 rqs_lib = { path = "crates/rqs_lib" }
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync"] }

@@ -286,13 +286,49 @@ impl FrameState {
 
         let carousel_offset: Option<f32> = live_drag.or_else(|| self.swipe_anim.map(|a| a.current_offset()));
 
+        // Drive embedded Samsung/Pixel Motion Photo clip playback for the active slide.
+        let allow_motion = self.cfg.motion_photos_enabled
+            && !self.paused
+            && self.overlay_mode == OverlayMode::Hidden
+            && surface_ready
+            && carousel_offset.is_none()
+            && self.current.is_some();
+        if allow_motion {
+            if let Some(curr_path) = self.queue.current_path() {
+                self.motion_player.start_for_photo(curr_path);
+            }
+            if let Some(frame) = self.motion_player.take_frame()
+                && let Some(g) = gfx.gl.as_ref()
+            {
+                if let Some(ms) = self.motion_slide.as_mut() {
+                    ms.update_rgba(g, frame.width, frame.height, &frame.rgba);
+                } else if let Ok(ms) = Slide::from_rgba(g, frame.width, frame.height, &frame.rgba) {
+                    self.motion_slide = Some(ms);
+                }
+            }
+            if !self.motion_player.is_playing()
+                && let (Some(old), Some(g)) = (self.motion_slide.take(), gfx.gl.as_ref())
+            {
+                old.destroy(g);
+            }
+        } else {
+            self.motion_player.stop();
+            if surface_ready
+                && let (Some(old), Some(g)) = (self.motion_slide.take(), gfx.gl.as_ref())
+            {
+                old.destroy(g);
+            }
+        }
+
         // Advance Ken Burns + auto-slideshow timers when not self.paused and not swiping.
         let effective_paused = self.paused
             || self.overlay_mode != OverlayMode::Hidden
             || !surface_ready
             || carousel_offset.is_some();
         if !effective_paused {
-            if let Some(slide) = self.current.as_mut() {
+            if let Some(slide) = self.current.as_mut()
+                && !self.motion_player.is_playing()
+            {
                 slide.elapsed += dt;
             }
             if let Some(prev) = self.outgoing.as_mut() {

@@ -308,6 +308,9 @@ pub struct FrameConfig {
     pub fit_mode: FitMode,
     /// Ken Burns pan-and-zoom strength.
     pub motion: MotionLevel,
+    /// Play embedded Motion Photo video clips (Samsung / Google Pixel) once per slide.
+    #[serde(default = "default_true")]
+    pub motion_photos_enabled: bool,
     /// Queue traversal order.
     pub order: OrderMode,
     /// Latitude for `api.weather.gov` lookup.
@@ -389,6 +392,7 @@ impl Default for FrameConfig {
             transition_secs: DEFAULT_TRANSITION_SECS,
             fit_mode: FitMode::Cover,
             motion: MotionLevel::Normal,
+            motion_photos_enabled: true,
             order: OrderMode::Shuffle,
             weather_lat: default_lat(),
             weather_lon: default_lon(),

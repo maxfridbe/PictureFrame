@@ -24,6 +24,8 @@ pub use linux_main::run_linux;
 mod mdns;
 #[cfg(not(target_arch = "wasm32"))]
 mod mdns;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod motion_photo;
 // On wasm32 the native-only halves of these service modules (ureq/threads/
 // AAudio/EXIF fs decoding) are dead until the web fetch/IndexedDB/audio
 // seams land (steps 5-7 of docs/porting-plan.md).
@@ -587,6 +589,10 @@ pub fn android_main(app: AndroidApp) {
             if let Some(s) = st.next_slide.take() {
                 s.destroy(g);
             }
+            if let Some(s) = st.motion_slide.take() {
+                s.destroy(g);
+            }
+            st.motion_player.stop();
         }
     }
     if let Some(s) = surface.take() {

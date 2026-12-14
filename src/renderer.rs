@@ -190,6 +190,103 @@ impl Slide {
         })
     }
 
+    /// Creates a zero-motion GPU slide texture from a decoded Motion Photo RGBA video frame.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn from_rgba(
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Self> {
+        let texture = unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| anyhow::anyhow!("glCreateTexture failed: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                width as i32,
+                height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(rgba),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            tex
+        };
+        Ok(Self {
+            texture,
+            name: String::new(),
+            width,
+            height,
+            taken_date: None,
+            camera_model: None,
+            motion: SlideMotion::random(MotionLevel::Off),
+            elapsed: 0.0,
+        })
+    }
+
+    /// Updates an existing Motion Photo slide texture in-place (reusing allocation when dimensions match).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn update_rgba(&mut self, gl: &glow::Context, width: u32, height: u32, rgba: &[u8]) {
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            if self.width == width && self.height == height {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(rgba),
+                );
+            } else {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    Some(rgba),
+                );
+                self.width = width;
+                self.height = height;
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
     /// Releases the underlying OpenGL texture handle.
     pub fn destroy(self, gl: &glow::Context) {
         // SAFETY: `gl` is the current context that owns `self.texture`.
