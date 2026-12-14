@@ -379,6 +379,9 @@ pub struct FrameConfig {
     /// Custom user-dragged widget positions (`widget_id -> [x, y]`).
     #[serde(default)]
     pub widget_positions: HashMap<String, [f32; 2]>,
+    /// Public Google Drive shared folder URL (or folder ID) for automatic photo sync.
+    #[serde(default)]
+    pub gdrive_url: String,
     /// Overlay widget visibility settings.
     #[serde(default)]
     pub widgets: WidgetToggles,
@@ -416,6 +419,7 @@ impl Default for FrameConfig {
             clock_style: default_clock_style(),
             clock_shadow: true,
             widget_positions: HashMap::new(),
+            gdrive_url: String::new(),
             widgets: WidgetToggles::default(),
         }
     }

@@ -237,6 +237,14 @@ impl PhotoQueue {
         }
     }
 
+    /// Quietly appends a background-synced photo (e.g. from Google Drive) if not already queued.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn append_if_new(&mut self, path: PathBuf) {
+        if !self.paths.iter().any(|p| p == &path) {
+            self.paths.push(path);
+        }
+    }
+
     /// Permanently deletes a photo by filename from disk and removes it from the queue.
     pub fn delete_by_name(&mut self, name: &str) -> bool {
         self.bump_generation();

@@ -64,6 +64,7 @@ pub enum SettingsTab {
     Slideshow,
     Display,
     Location,
+    Drive,
     Device,
 }
 
@@ -107,6 +108,10 @@ pub enum UiAction {
     RevokeUser(String),
     /// Enable/disable Android Quick Share LAN receiver and auto-accept mode.
     SetQuickShare(bool, bool),
+    /// Save a public Google Drive folder URL without blocking.
+    SetGDriveUrl(String),
+    /// Save a public Google Drive folder URL and trigger an immediate test & sync.
+    TestGDriveSync(String),
     /// Reset all dragged widget positions back to default layout.
     ResetWidgetLayout,
     /// Advance immediately to the next photo.
@@ -147,6 +152,8 @@ pub struct SettingsUiState {
     pub editing_frame_name: bool,
     /// Shift key state for the inline frame name keyboard.
     pub name_shift: bool,
+    /// Inline touch keyboard open for typing a Google Drive URL/ID (`Drive` tab).
+    pub editing_gdrive_url: bool,
 }
 
 impl SettingsUiState {
@@ -163,6 +170,7 @@ impl SettingsUiState {
             confirm_delete: false,
             editing_frame_name: false,
             name_shift: false,
+            editing_gdrive_url: false,
         };
         st.refresh_dir();
         st
@@ -372,6 +380,8 @@ pub struct StatusSnapshot<'a> {
     pub local_ip: &'a str,
     /// Last decode error message if any.
     pub last_error: Option<&'a str>,
+    /// Live Google Drive public folder sync status.
+    pub gdrive_status: &'a crate::gdrive::GDriveStatus,
 }
 
 /// Draws the hold-progress ring, empty-folder notice, quick menu, or minimalist settings screen.
@@ -691,6 +701,7 @@ fn draw_settings_screen(
                                         (SettingsTab::Slideshow, icons::PHOTO, "Slideshow"),
                                         (SettingsTab::Display, icons::WIDGETS, "Display"),
                                         (SettingsTab::Location, icons::WX_PARTLY, "Weather & Time"),
+                                        (SettingsTab::Drive, icons::WX_CLOUD, "Google Drive"),
                                         (SettingsTab::Device, icons::SETTINGS, "Device"),
                                     ] {
                                         let active = ui_state.tab == tab;
@@ -712,7 +723,7 @@ fn draw_settings_screen(
                                         ui.add_space(6.0);
                                     }
 
-                                    ui.add_space(160.0);
+                                    ui.add_space(110.0);
 
                                     if flat_btn(
                                         ui,
@@ -764,6 +775,13 @@ fn draw_settings_screen(
                                         if let Some(a) = draw_tab_location(
                                             ui, draft_cfg, ui_state, status,
                                         ) {
+                                            action = a;
+                                        }
+                                    }
+                                    SettingsTab::Drive => {
+                                        if let Some(a) =
+                                            draw_tab_drive(ui, draft_cfg, ui_state, status)
+                                        {
                                             action = a;
                                         }
                                     }
@@ -1295,6 +1313,226 @@ fn draw_tab_location(
     });
 
     action
+}
+
+/// Google Drive public folder sync settings tab.
+fn draw_tab_drive(
+    ui: &mut egui::Ui,
+    draft_cfg: &mut FrameConfig,
+    ui_state: &mut SettingsUiState,
+    status: &StatusSnapshot<'_>,
+) -> Option<UiAction> {
+    let mut action = None;
+    section_heading(ui, "Google Drive Photo Sync");
+
+    ui.label(
+        RichText::new(
+            "Paste a public Google Drive folder link (or ID). Images are auto-resized and deduplicated; deleting a photo from Drive keeps the local copy without re-importing.",
+        )
+        .size(13.0)
+        .color(TEXT_MUTED),
+    );
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Public Folder Link / ID")
+                .size(15.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let lbl = if ui_state.editing_gdrive_url {
+                "Done"
+            } else {
+                "Keyboard"
+            };
+            if flat_btn(
+                ui,
+                lbl,
+                if ui_state.editing_gdrive_url {
+                    BG_SELECTED
+                } else {
+                    BG_CONTROL
+                },
+                96.0,
+                34.0,
+            ) {
+                ui_state.editing_gdrive_url = !ui_state.editing_gdrive_url;
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    Frame::none()
+        .fill(Color32::from_rgb(20, 23, 30))
+        .stroke(Stroke::new(1.0_f32, DIVIDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            ui.set_width(544.0);
+            let shown = if draft_cfg.gdrive_url.trim().is_empty() {
+                "Not set — tap Keyboard or set via the QR-code website"
+            } else {
+                draft_cfg.gdrive_url.as_str()
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(shown)
+                        .size(13.0)
+                        .color(if draft_cfg.gdrive_url.trim().is_empty() {
+                            TEXT_MUTED
+                        } else {
+                            Color32::from_rgb(125, 211, 252)
+                        }),
+                )
+                .wrap(),
+            );
+        });
+
+    if ui_state.editing_gdrive_url {
+        ui.add_space(8.0);
+        draw_url_keyboard(ui, &mut draft_cfg.gdrive_url, &mut ui_state.name_shift);
+    }
+
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let test_lbl = if status.gdrive_status.syncing {
+            "Syncing..."
+        } else {
+            "Test & Sync Now"
+        };
+        if flat_btn(ui, test_lbl, BG_SELECTED, 170.0, 40.0) && !status.gdrive_status.syncing {
+            action = Some(UiAction::TestGDriveSync(draft_cfg.gdrive_url.clone()));
+        }
+        ui.add_space(8.0);
+        if flat_btn(ui, "Clear Link", BG_CONTROL, 110.0, 40.0) {
+            draft_cfg.gdrive_url.clear();
+            action = Some(UiAction::SetGDriveUrl(String::new()));
+        }
+    });
+
+    divider(ui);
+
+    let gs = status.gdrive_status;
+    let has_err = !gs.last_error.is_empty();
+    Frame::none()
+        .fill(if has_err {
+            Color32::from_rgba_unmultiplied(127, 29, 29, 130)
+        } else {
+            Color32::from_rgb(24, 28, 36)
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if has_err {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                DIVIDER
+            },
+        ))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(544.0);
+            let title_line = if !gs.folder_name.is_empty() {
+                format!("Folder: {}", gs.folder_name)
+            } else if has_err {
+                "Link / Sync Issue".to_owned()
+            } else {
+                "Sync Status".to_owned()
+            };
+            ui.label(
+                RichText::new(title_line)
+                    .size(15.0)
+                    .strong()
+                    .color(if has_err {
+                        Color32::from_rgb(254, 202, 202)
+                    } else {
+                        TEXT_PRIMARY
+                    }),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&gs.status_text)
+                        .size(13.0)
+                        .color(if has_err {
+                            Color32::from_rgb(254, 226, 226)
+                        } else {
+                            Color32::from_rgb(134, 239, 172)
+                        }),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            let next_lbl = crate::gdrive::format_interval(gs.next_interval_secs.max(60));
+            ui.label(
+                RichText::new(format!(
+                    "Images in folder: {}   •   Imported total: {}   •   Check interval: {} (backoff up to 3d)",
+                    gs.total_images_found, gs.total_imported_ever, next_lbl
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+        });
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(format!(
+            "Tip: You can also paste the Drive link from your phone at http://{}:{}",
+            status.local_ip, draft_cfg.web_port
+        ))
+        .size(12.0)
+        .color(TEXT_MUTED),
+    );
+
+    action
+}
+
+/// Compact touch keyboard with URL symbols for entering a Google Drive link or folder ID.
+fn draw_url_keyboard(ui: &mut egui::Ui, target: &mut String, shift: &mut bool) {
+    let rows: [&[&str]; 4] = [
+        &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "_"],
+        &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "/"],
+        &["a", "s", "d", "f", "g", "h", "j", "k", "l", ".", ":"],
+        &["z", "x", "c", "v", "b", "n", "m", "?", "="],
+    ];
+    Frame::none()
+        .fill(Color32::from_rgb(24, 27, 34))
+        .stroke(Stroke::new(1.0_f32, DIVIDER))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(8.0, 8.0))
+        .show(ui, |ui| {
+            for (r_idx, row) in rows.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if r_idx == 3
+                        && flat_btn(
+                            ui,
+                            if *shift { "SHIFT" } else { "Shift" },
+                            if *shift { BG_SELECTED } else { BG_CONTROL },
+                            54.0,
+                            32.0,
+                        )
+                    {
+                        *shift = !*shift;
+                    }
+                    for &k in *row {
+                        let ch = if *shift && k.chars().all(|c| c.is_ascii_alphabetic()) {
+                            k.to_ascii_uppercase()
+                        } else {
+                            k.to_owned()
+                        };
+                        if flat_btn(ui, &ch, BG_CONTROL, 36.0, 32.0) && target.len() < 160 {
+                            target.push_str(&ch);
+                        }
+                    }
+                    if r_idx == 3 && flat_btn(ui, "Bksp", BG_CONTROL, 56.0, 32.0) {
+                        target.pop();
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
 }
 
 /// Device tab: Boot Screen theme, Network IP & ADB Debug toggle, Hidden Photos, Rescan, Quit.

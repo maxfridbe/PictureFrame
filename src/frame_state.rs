@@ -61,6 +61,7 @@ pub(crate) struct FrameState {
     pub mdns: crate::mdns::MdnsBroadcaster,
     pub web_server: crate::webserver::WebServer,
     pub quickshare: crate::quickshare::QuickShareService,
+    pub gdrive: crate::gdrive::GDriveSync,
     pub radio: RadioPlayer,
     pub alarm_ringer: AlarmRinger,
 
@@ -138,6 +139,7 @@ impl FrameState {
         let weather_lon = cfg.weather_lon;
         let adb_debug = cfg.adb_debug_enabled;
         let mdns_slug = cfg.mdns_slug();
+        let gdrive_url = cfg.gdrive_url.clone();
 
         Self {
             cfg,
@@ -160,6 +162,11 @@ impl FrameState {
                 qs_auto_accept,
                 quickshare_name.clone(),
                 photo_dir.clone(),
+            ),
+            gdrive: crate::gdrive::GDriveSync::start(
+                gdrive_url,
+                photo_dir.clone(),
+                config_dir.to_path_buf(),
             ),
             radio: RadioPlayer::new(),
             alarm_ringer: AlarmRinger::default(),

@@ -72,6 +72,37 @@ impl FrameState {
                     self.draft_cfg.authorized_users = users;
                     self.cfg.save(config_dir);
                 }
+                webserver::WebEvent::UpdateGDriveUrl(url) => {
+                    alog(&format!("Web portal updated Google Drive URL: {url}"));
+                    self.cfg.gdrive_url = url.clone();
+                    self.draft_cfg.gdrive_url = url;
+                    self.cfg.save(config_dir);
+                    self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+                    if !self.cfg.gdrive_url.trim().is_empty() {
+                        self.gdrive.trigger_now();
+                    }
+                }
+                webserver::WebEvent::TriggerGDriveSync => {
+                    self.gdrive.trigger_now();
+                }
+            }
+        }
+
+        // Poll newly imported photos from the background Google Drive public folder sync.
+        while let Some(ev) = self.gdrive.try_recv() {
+            match ev {
+                crate::gdrive::GDriveEvent::PhotoImported(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("photo")
+                        .to_owned();
+                    self.queue.append_if_new(path);
+                    self.hud_toast = Some((
+                        format!("Google Drive: imported {fname}"),
+                        Instant::now(),
+                    ));
+                }
             }
         }
 

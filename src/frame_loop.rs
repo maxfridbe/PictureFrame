@@ -202,6 +202,9 @@ impl FrameState {
             let local_ip_str = crate::mdns::local_ipv4()
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "Not connected".to_owned());
+            let gdrive_status = self.gdrive.status();
+            self.web_server
+                .update_gdrive(&self.cfg.gdrive_url, gdrive_status.clone());
             let status = StatusSnapshot {
                 current_name: curr_name,
                 photo_count: self.queue.len(),
@@ -209,6 +212,7 @@ impl FrameState {
                 weather_location: weather_loc,
                 local_ip: &local_ip_str,
                 last_error: self.last_error.as_deref(),
+                gdrive_status: &gdrive_status,
             };
             let web_url_opt = if self.cfg.web_server_enabled {
                 crate::mdns::local_ipv4().map(|ip| format!("http://{ip}:{}", self.cfg.web_port))
@@ -599,6 +603,19 @@ impl FrameState {
                     &self.cfg.photo_dir,
                 );
             }
+            UiAction::SetGDriveUrl(url) => {
+                self.cfg.gdrive_url = url.clone();
+                self.draft_cfg.gdrive_url = url;
+                self.cfg.save(config_dir);
+                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+            }
+            UiAction::TestGDriveSync(url) => {
+                self.cfg.gdrive_url = url.clone();
+                self.draft_cfg.gdrive_url = url;
+                self.cfg.save(config_dir);
+                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
+                self.gdrive.trigger_now();
+            }
             UiAction::ResetWidgetLayout => {
                 self.cfg.widget_positions.clear();
                 self.draft_cfg.widget_positions.clear();
@@ -743,6 +760,7 @@ impl FrameState {
                     &self.cfg.quickshare_name,
                     &self.cfg.photo_dir,
                 );
+                self.gdrive.update(&self.cfg.gdrive_url, &self.cfg.photo_dir);
                 if need_rescan {
                     if let Some(g) = gfx.gl.as_ref() {
                         if let Some(s) = self.prev_slide.take() {

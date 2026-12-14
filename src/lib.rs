@@ -13,6 +13,8 @@ mod config;
 mod frame_loop;
 mod frame_pre;
 mod frame_state;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod gdrive;
 mod gfx;
 mod icons;
 #[cfg(all(feature = "linux", not(target_os = "android")))]

@@ -54,6 +54,10 @@ pub enum WebEvent {
     UpdateEvents(Vec<UpcomingItem>),
     /// Authorized users list changed; persist to `FrameConfig`.
     UsersChanged(Vec<AuthorizedUser>),
+    /// Public Google Drive folder URL was updated from the Web Portal.
+    UpdateGDriveUrl(String),
+    /// User clicked Test & Sync Now for Google Drive from the Web Portal.
+    TriggerGDriveSync,
 }
 
 /// Shared runtime configuration and auth state for the web server.
@@ -62,6 +66,8 @@ struct WebShared {
     password: String,
     users: Vec<AuthorizedUser>,
     pending_pair: Option<PendingPair>,
+    gdrive_url: String,
+    gdrive_status: crate::gdrive::GDriveStatus,
 }
 
 /// Handle to the background LAN web server.
@@ -86,6 +92,8 @@ impl WebServer {
             password,
             users,
             pending_pair: None,
+            gdrive_url: String::new(),
+            gdrive_status: crate::gdrive::GDriveStatus::default(),
         }));
         let (tx, rx) = mpsc::channel();
 
@@ -115,6 +123,14 @@ impl WebServer {
             sh.photo_dir = photo_dir.to_owned();
             sh.password = password.to_owned();
             sh.users = users.to_vec();
+        }
+    }
+
+    /// Updates the cached Google Drive URL & live sync status exposed to `/api/gdrive`.
+    pub fn update_gdrive(&self, url: &str, status: crate::gdrive::GDriveStatus) {
+        if let Ok(mut sh) = self.shared.lock() {
+            sh.gdrive_url = url.to_owned();
+            sh.gdrive_status = status;
         }
     }
 
@@ -632,6 +648,43 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
                 send_response(&mut stream, "400 Bad Request", "text/plain", b"Bad index");
             }
         }
+        ("GET", "/api/gdrive") => {
+            let (url, status) = {
+                let sh = shared.lock().unwrap();
+                (sh.gdrive_url.clone(), sh.gdrive_status.clone())
+            };
+            let resp = format!(
+                r#"{{"url":{},"status":{}}}"#,
+                serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_owned()),
+                serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_owned())
+            );
+            send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+        }
+        ("POST", "/api/gdrive") => {
+            #[derive(Deserialize)]
+            struct DriveReq {
+                url: String,
+            }
+            if let Ok(req) = serde_json::from_slice::<DriveReq>(&body) {
+                let clean = req.url.trim().to_owned();
+                if let Ok(mut sh) = shared.lock() {
+                    sh.gdrive_url = clean.clone();
+                }
+                let _ = tx.send(WebEvent::UpdateGDriveUrl(clean));
+                send_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
+            } else {
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"Invalid JSON"}"#,
+                );
+            }
+        }
+        ("POST", "/api/gdrive/test") => {
+            let _ = tx.send(WebEvent::TriggerGDriveSync);
+            send_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
+        }
         _ => send_response(&mut stream, "404 Not Found", "text/plain", b"Not Found"),
     }
 }
@@ -889,7 +942,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
   header h1 { font-size:20px; font-weight:700; margin:0; letter-spacing:-0.02em; }
   .pill { font-size:11px; color:var(--muted); background:var(--surface2); padding:4px 10px; border-radius:99px; border:1px solid var(--border); }
-  .tabs { display:grid; grid-template-columns:1fr 1fr; gap:8px; background:var(--surface); padding:5px; border-radius:14px; border:1px solid var(--border); margin-bottom:16px; }
+  .tabs { display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; background:var(--surface); padding:5px; border-radius:14px; border:1px solid var(--border); margin-bottom:16px; }
   .tab { padding:10px; border:0; border-radius:10px; background:transparent; color:var(--muted); font-size:14px; font-weight:600; cursor:pointer; }
   .tab.active { background:var(--accent); color:#fff; }
   .card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:16px; margin-bottom:14px; }
@@ -977,8 +1030,9 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
   <div id="mainApp" class="hidden">
     <div class="tabs">
-      <button id="tPhoto" class="tab active" onclick="showTab('photo')">Upload Photo</button>
+      <button id="tPhoto" class="tab active" onclick="showTab('photo')">Photo</button>
       <button id="tEvents" class="tab" onclick="showTab('events')">Calendar</button>
+      <button id="tDrive" class="tab" onclick="showTab('drive')">Google Drive</button>
     </div>
 
     <div id="tabPhoto" class="card">
@@ -1078,6 +1132,22 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <div id="evList"></div>
       </div>
     </div>
+
+    <div id="tabDrive" class="hidden">
+      <div class="card">
+        <div class="field">
+          <label>Public Google Drive Folder Link</label>
+          <input id="gdUrl" placeholder="https://drive.google.com/drive/folders/...">
+        </div>
+        <button class="btn" onclick="saveDriveUrl()">Save &amp; Test Link</button>
+        <button class="btn ghost" onclick="testDriveNow()">Sync Now</button>
+        <div id="gdStatus" class="status"></div>
+      </div>
+      <div class="card" id="gdInfoCard">
+        <div style="font-size:15px;font-weight:700;margin-bottom:6px;" id="gdFolderTitle">Drive Sync Status</div>
+        <div style="font-size:13px;color:var(--muted);line-height:1.5;" id="gdInfoBody">Loading status...</div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1114,6 +1184,13 @@ function signedFetch(method, path, body=null, contentType=null) {
 }
 
 async function init() {
+  const qs = new URLSearchParams(location.search);
+  const urlTok = qs.get('authtoken');
+  if (urlTok && urlTok.trim()) {
+    token = urlTok.trim();
+    localStorage.setItem('frame_token', token);
+    history.replaceState({}, '', location.pathname);
+  }
   if (alias) document.getElementById('aliasInput').value = alias;
   if (token) {
     const r = await signedFetch('GET', '/api/me');
@@ -1180,13 +1257,53 @@ function unlockUI() {
     document.getElementById('evStatus').textContent = 'Calendar invite imported!';
   }
   loadEvents();
+  loadDriveStatus();
 }
 
 function showTab(t) {
   document.getElementById('tabPhoto').classList.toggle('hidden', t !== 'photo');
   document.getElementById('tabEvents').classList.toggle('hidden', t !== 'events');
+  document.getElementById('tabDrive').classList.toggle('hidden', t !== 'drive');
   document.getElementById('tPhoto').classList.toggle('active', t === 'photo');
   document.getElementById('tEvents').classList.toggle('active', t === 'events');
+  document.getElementById('tDrive').classList.toggle('active', t === 'drive');
+  if (t === 'drive') loadDriveStatus();
+}
+
+async function loadDriveStatus() {
+  const r = await signedFetch('GET', '/api/gdrive');
+  if (!r.ok) return;
+  const data = await r.json();
+  if (data.url !== undefined && document.activeElement !== document.getElementById('gdUrl')) {
+    document.getElementById('gdUrl').value = data.url || '';
+  }
+  const st = data.status || {};
+  document.getElementById('gdFolderTitle').textContent = st.folder_name ? ('Folder: ' + st.folder_name) : 'Drive Sync Status';
+  const errHtml = st.last_error ? `<div style="color:#fca5a5;margin-top:6px;">Error: ${esc(st.last_error)}</div>` : '';
+  const mins = Math.max(1, Math.round((st.next_interval_secs || 900) / 60));
+  const sched = mins >= 1440 ? (Math.round(mins / 1440) + 'd') : (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm'));
+  document.getElementById('gdInfoBody').innerHTML =
+    `<div>${esc(st.status_text || 'Not configured')}</div>` +
+    `<div style="margin-top:6px;">Images in folder: <strong>${st.total_images_found || 0}</strong> &bull; Imported total: <strong>${st.total_imported_ever || 0}</strong> &bull; Check interval: <strong>${sched}</strong></div>` +
+    errHtml;
+}
+
+async function saveDriveUrl() {
+  const url = document.getElementById('gdUrl').value.trim();
+  document.getElementById('gdStatus').textContent = 'Saving & testing Google Drive link...';
+  const r = await signedFetch('POST', '/api/gdrive', JSON.stringify({ url }), 'application/json');
+  if (r.ok) {
+    document.getElementById('gdStatus').textContent = url ? 'Saved! Enumerating & syncing photos...' : 'Google Drive link cleared.';
+    setTimeout(loadDriveStatus, 2500);
+    setTimeout(loadDriveStatus, 6500);
+  }
+}
+
+async function testDriveNow() {
+  document.getElementById('gdStatus').textContent = 'Triggering Google Drive sync...';
+  await signedFetch('POST', '/api/gdrive/test');
+  setTimeout(loadDriveStatus, 2500);
+  setTimeout(loadDriveStatus, 6500);
 }
 
 function setMode(m) {
