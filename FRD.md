@@ -128,6 +128,7 @@
   - **Photo Uploader with Interactive Framing Editor:** Preview and crop/frame photos to display resolution + 10% Ken Burns pan margin before uploading; newly uploaded photos appear immediately on the frame.
   - **Rich Calendar Editor:** Monthly visual calendar, tap-a-day filtering, icon badges, add/edit/delete events (`POST /api/events/update`), and `.ics` share-target import.
   - **Document Upload:** Upload `.txt`/`.md`/`.pdf` files directly to the frame's document overlay + widget bar.
+  - **iPhone Share Sheet (`/api/ios-share`):** Dedicated `?token=`-authenticated universal receiver (`GET` connection test + `POST` auto-detecting Photos/HEIC, PDFs, Notes/Text, and `.ics` calendar files) with a built-in **iPhone** tab on the Web Portal featuring a 1-tap HTTP-safe Copy URL button, `shortcuts://create-shortcut` launcher, and 30-second Apple Shortcut setup guide.
   - **Google Drive Sync Manager:** Add, inspect status, and delete public Google Drive folder links.
   - **PWA Manifest & Web Share Target:** Installable on phones as a Progressive Web App.
 

@@ -247,6 +247,9 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
     let path_clean = path.split('?').next().unwrap_or(path);
+    let query_token = query_param(path, "token")
+        .or_else(|| query_param(path, "authtoken"))
+        .unwrap_or_default();
     log::info!(
         "Web portal req: {} {} from {:?}",
         method,
@@ -425,6 +428,14 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
         if matched_alias.is_none() && !sh.password.is_empty() && pass_hdr == sh.password {
             matched_alias = Some("PIN User".to_owned());
         }
+        // Allow simple `?token=` authentication on `/api/ios-share` for Apple Shortcuts.
+        if matched_alias.is_none() && path_clean == "/api/ios-share" && !query_token.is_empty() {
+            if let Some(user) = sh.users.iter().find(|u| u.token == query_token) {
+                matched_alias = Some(user.alias.clone());
+            } else if !sh.password.is_empty() && query_token == sh.password {
+                matched_alias = Some("iOS Shortcut".to_owned());
+            }
+        }
         (sh.photo_dir.clone(), sh.password.clone(), matched_alias)
     };
 
@@ -457,6 +468,103 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<WebShared>>, tx: Sende
     }
 
     match (method, path_clean) {
+        ("GET", "/api/ios-share") => {
+            send_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                b"Connected to PictureFrame! Ready to receive Photos, PDFs, Notes & Calendar events.",
+            );
+        }
+        ("POST", "/api/ios-share") => {
+            let payload = if content_type.contains("multipart/form-data") {
+                extract_multipart_file(&body, &content_type).unwrap_or(&body)
+            } else {
+                &body
+            };
+            if payload.is_empty() {
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Empty share payload",
+                );
+                return;
+            }
+            if is_ics_payload(payload) {
+                let (added, upcoming) = import_ics_into_feed(&photo_dir, payload);
+                if added > 0 {
+                    let _ = tx.send(WebEvent::UpdateEvents(upcoming));
+                }
+                let msg = format!("Added {added} calendar event(s) to PictureFrame!");
+                send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", msg.as_bytes());
+                return;
+            }
+            if crate::docs::is_pdf_bytes(payload) {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let fname = format!("iPhone_{ts}.pdf");
+                match crate::docs::save_doc_bytes(&photo_dir, &fname, payload, crate::docs::DocKind::Pdf) {
+                    Ok(doc) => {
+                        let _ = tx.send(WebEvent::ShowDocument(doc));
+                        send_response(
+                            &mut stream,
+                            "200 OK",
+                            "text/plain; charset=utf-8",
+                            b"PDF opened on PictureFrame!",
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed to save PDF: {e}");
+                        send_response(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", msg.as_bytes());
+                    }
+                }
+                return;
+            }
+            // Try decoding as a photo (JPEG, PNG, WebP, HEIC, Motion Photo) first.
+            if let Ok(saved_path) = save_uploaded_photo(&photo_dir, payload, true) {
+                let _ = tx.send(WebEvent::ShowPhoto(saved_path));
+                send_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    b"Photo shown on PictureFrame!",
+                );
+                return;
+            }
+            // Otherwise if it's valid UTF-8 text (e.g. shared Note or text file), open in Text Viewer.
+            if content_type.starts_with("text/") || std::str::from_utf8(payload).is_ok() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let fname = format!("iPhone_{ts}.txt");
+                match crate::docs::save_doc_bytes(&photo_dir, &fname, payload, crate::docs::DocKind::Text) {
+                    Ok(doc) => {
+                        let _ = tx.send(WebEvent::ShowDocument(doc));
+                        send_response(
+                            &mut stream,
+                            "200 OK",
+                            "text/plain; charset=utf-8",
+                            b"Note opened on PictureFrame!",
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed to save note: {e}");
+                        send_response(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", msg.as_bytes());
+                    }
+                }
+                return;
+            }
+            send_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"Unsupported file type",
+            );
+        }
         ("POST", "/api/upload") => match save_uploaded_photo(&photo_dir, &body, false) {
             Ok(saved_path) => {
                 let _ = tx.send(WebEvent::ShowPhoto(saved_path.clone()));
@@ -1087,7 +1195,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <div class="tabs">
       <button id="tPhoto" class="tab active" onclick="showTab('photo')">Photo</button>
       <button id="tEvents" class="tab" onclick="showTab('events')">Calendar</button>
-      <button id="tDrive" class="tab" onclick="showTab('drive')">Google Drive</button>
+      <button id="tDrive" class="tab" onclick="showTab('drive')">Drive</button>
+      <button id="tIos" class="tab" onclick="showTab('ios')">iPhone</button>
     </div>
 
     <div id="tabPhoto" class="card">
@@ -1204,6 +1313,33 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <div id="gdLinkList"></div>
       </div>
     </div>
+
+    <div id="tabIos" class="hidden">
+      <div class="card">
+        <div style="font-size:16px;font-weight:700;margin-bottom:6px;">iPhone Share Sheet Setup</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">
+          Share Photos, PDFs, Notes, or Calendar (.ics) straight from the iOS Share Sheet over local Wi-Fi (works over HTTP, no extra app needed).
+        </div>
+        <div class="field">
+          <label>Your Personal iPhone Share URL</label>
+          <input id="iosShareUrl" readonly onclick="this.select()" style="font-family:monospace;font-size:12px;">
+        </div>
+        <button class="btn" onclick="copyIosUrl()">1. Copy Share URL</button>
+        <a class="btn ghost" href="shortcuts://create-shortcut" style="display:block;text-align:center;text-decoration:none;margin-top:8px;">2. Open Apple Shortcuts App</a>
+        <button class="btn ghost" onclick="testIosShare()" style="margin-top:8px;">Test Connection</button>
+        <div id="iosStatus" class="status"></div>
+      </div>
+      <div class="card">
+        <div style="font-size:14px;font-weight:700;margin-bottom:8px;">30-Second One-Time Shortcut Steps</div>
+        <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.65;color:#cbd5e1;">
+          <li>Tap <strong>Copy Share URL</strong> above, then tap <strong>Open Apple Shortcuts App</strong>.</li>
+          <li>Tap the <strong>&#9432;</strong> (info) icon at the bottom and turn on <strong>Show in Share Sheet</strong> (allow Images, PDFs, Text, Files).</li>
+          <li>Add action <strong>Repeat with Each</strong> &rarr; set to <strong>Shortcut Input</strong>.</li>
+          <li>Inside the loop, add <strong>Get Contents of URL</strong> &rarr; paste your URL &rarr; tap the arrow &rarr; Method: <strong>POST</strong> &rarr; Request Body: <strong>File</strong> &rarr; File: <strong>Repeat Item</strong>.</li>
+          <li><em>Optional:</em> after End Repeat, add <strong>Show Notification</strong> &rarr; <strong>Repeat Results</strong>. Name it <strong>Send to PictureFrame</strong>!</li>
+        </ol>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1314,16 +1450,67 @@ function unlockUI() {
   }
   loadEvents();
   loadDriveStatus();
+  updateIosShareUrl();
 }
 
 function showTab(t) {
   document.getElementById('tabPhoto').classList.toggle('hidden', t !== 'photo');
   document.getElementById('tabEvents').classList.toggle('hidden', t !== 'events');
   document.getElementById('tabDrive').classList.toggle('hidden', t !== 'drive');
+  document.getElementById('tabIos').classList.toggle('hidden', t !== 'ios');
   document.getElementById('tPhoto').classList.toggle('active', t === 'photo');
   document.getElementById('tEvents').classList.toggle('active', t === 'events');
   document.getElementById('tDrive').classList.toggle('active', t === 'drive');
+  document.getElementById('tIos').classList.toggle('active', t === 'ios');
   if (t === 'drive') loadDriveStatus();
+  if (t === 'ios') updateIosShareUrl();
+}
+
+function updateIosShareUrl() {
+  const el = document.getElementById('iosShareUrl');
+  if (!el) return;
+  el.value = window.location.origin + '/api/ios-share?token=' + encodeURIComponent(token || '');
+}
+
+function copyIosUrl() {
+  const el = document.getElementById('iosShareUrl');
+  const st = document.getElementById('iosStatus');
+  if (!el || !el.value) return;
+  let ok = false;
+  try {
+    el.focus();
+    el.select();
+    el.setSelectionRange(0, 99999);
+    ok = document.execCommand('copy');
+  } catch (e) {}
+  if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(() => {
+      st.textContent = 'Copied! Now tap Open Apple Shortcuts App.';
+      st.className = 'status ok';
+    }).catch(() => {
+      st.textContent = 'Tap the URL box above and choose Copy.';
+      st.className = 'status';
+    });
+    return;
+  }
+  st.textContent = ok ? 'Copied! Now tap Open Apple Shortcuts App.' : 'Tap the URL box above and choose Copy.';
+  st.className = ok ? 'status ok' : 'status';
+}
+
+async function testIosShare() {
+  const st = document.getElementById('iosStatus');
+  const url = document.getElementById('iosShareUrl').value;
+  st.textContent = 'Testing...';
+  st.className = 'status';
+  try {
+    const r = await fetch(url);
+    const txt = await r.text();
+    st.textContent = r.ok ? txt : ('Error: ' + txt);
+    st.className = r.ok ? 'status ok' : 'status err';
+  } catch (e) {
+    st.textContent = 'Connection failed: ' + e;
+    st.className = 'status err';
+  }
 }
 
 async function loadDriveStatus() {
@@ -1728,3 +1915,58 @@ init();
 </body>
 </html>
 "##;
+
+/// Extracts a URL query parameter (with `%XX` decoding) from a request path such as
+/// `/api/ios-share?token=abc123&foo=bar`.
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let qs = path.split_once('?')?.1;
+    for pair in qs.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_param_extracts_and_decodes_token() {
+        assert_eq!(
+            query_param("/api/ios-share?token=abc%2D123&x=1", "token").as_deref(),
+            Some("abc-123")
+        );
+        assert_eq!(
+            query_param("/api/ios-share?authtoken=my%20key", "authtoken").as_deref(),
+            Some("my key")
+        );
+        assert_eq!(query_param("/api/ios-share", "token"), None);
+    }
+}
