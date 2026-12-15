@@ -70,9 +70,10 @@ impl MdnsBroadcaster {
 /// Main mDNS loop: responds to queries and sends periodic multicast announcements while enabled.
 fn mdns_loop(enabled: Arc<AtomicBool>, slug: Arc<Mutex<String>>) {
     let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
-    // Try binding port 5353 to answer queries; fall back to ephemeral port for announcements only.
-    let sock = UdpSocket::bind(("0.0.0.0", MDNS_PORT))
-        .or_else(|_| UdpSocket::bind("0.0.0.0:0"));
+    // Bind an ephemeral UDP port so we never steal UDP 5353 from Quick Share's
+    // `mdns_sd` responder (which caused `EADDRINUSE` races on Android), while
+    // still multicasting periodic mDNS announcements to 224.0.0.251:5353.
+    let sock = UdpSocket::bind("0.0.0.0:0");
     let Ok(sock) = sock else {
         log::warn!("mDNS: failed to bind UDP socket");
         return;
