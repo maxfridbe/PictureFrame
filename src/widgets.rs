@@ -2501,7 +2501,7 @@ impl WidgetState {
                         ui.painter().rect_stroke(
                             snooze_rect,
                             Rounding::same(34.0),
-                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
                         );
                         ui.painter().text(
                             snooze_rect.center(),

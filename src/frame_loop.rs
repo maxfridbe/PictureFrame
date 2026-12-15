@@ -375,7 +375,8 @@ impl FrameState {
                 .with_timezone(&offset)
                 .hour() as u8;
             // Preview live from draft_cfg while Settings modal is open.
-            let active_cfg = if self.overlay_mode == OverlayMode::Settings {
+            let in_settings = self.overlay_mode == crate::ui::OverlayMode::Config;
+            let active_cfg = if in_settings {
                 &self.draft_cfg
             } else {
                 &self.cfg
@@ -391,17 +392,17 @@ impl FrameState {
                 crate::config::NightMode::AlwaysOn => true,
             };
             let target_strength = if want_night_filter { 1.0_f32 } else { 0.0_f32 };
-            let step = (dt * 0.9).min(1.0);
+            let step = (inputs.dt * 0.9).min(1.0);
             if self.night_filter_strength < target_strength {
                 self.night_filter_strength = (self.night_filter_strength + step).min(target_strength);
             } else if self.night_filter_strength > target_strength {
                 self.night_filter_strength = (self.night_filter_strength - step).max(target_strength);
             }
-            if let Some(renderer) = gfx.renderer.as_ref() {
+            if let Some(renderer) = gfx.slide_renderer.as_ref() {
                 renderer.apply_night_filter(width, height, self.night_filter_strength);
             }
 
-            if self.overlay_mode != OverlayMode::Settings {
+            if !in_settings {
                 let target_bri = if self.cfg.night_dim_enabled && in_night {
                     self.cfg.night_brightness
                 } else {
