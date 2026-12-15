@@ -311,6 +311,46 @@ fn apply_boot_theme_async(theme: BootTheme) {
         });
 }
 
+/// Applies the configured Android screen rotation policy asynchronously via `su`.
+///
+/// Uses direct `su 0 settings put system ...` calls (without `sh -c`) so rooted
+/// RK3326 frames apply auto-rotate or fixed `user_rotation` reliably on startup.
+#[cfg(target_os = "android")]
+fn set_screen_rotation_async(rot: crate::config::ScreenRotation) {
+    use crate::config::ScreenRotation;
+    let _ = std::thread::Builder::new()
+        .name("rotation-set".to_owned())
+        .spawn(move || {
+            let run_setting = |key: &str, val: &str| {
+                let _ = std::process::Command::new("/system/xbin/su")
+                    .args(["0", "settings", "put", "system", key, val])
+                    .status();
+            };
+            match rot {
+                ScreenRotation::Auto => {
+                    run_setting("accelerometer_rotation", "1");
+                }
+                ScreenRotation::Deg0 => {
+                    run_setting("accelerometer_rotation", "0");
+                    run_setting("user_rotation", "0");
+                }
+                ScreenRotation::Deg90 => {
+                    run_setting("accelerometer_rotation", "0");
+                    run_setting("user_rotation", "1");
+                }
+                ScreenRotation::Deg180 => {
+                    run_setting("accelerometer_rotation", "0");
+                    run_setting("user_rotation", "2");
+                }
+                ScreenRotation::Deg270 => {
+                    run_setting("accelerometer_rotation", "0");
+                    run_setting("user_rotation", "3");
+                }
+            }
+            alog(&format!("Applied screen_rotation={rot:?}"));
+        });
+}
+
 /// Sets the Android screen brightness (`25..=255`) asynchronously via `su`.
 #[cfg(target_os = "android")]
 fn set_screen_brightness_async(val: u8) {
@@ -426,6 +466,7 @@ pub fn android_main(app: AndroidApp) {
     let gles2_lib = unsafe { dlopen(c"libGLESv2.so".as_ptr(), RTLD_NOW) };
 
     let mut st = frame_state::FrameState::new(&config_dir);
+    set_screen_rotation_async(st.cfg.screen_rotation);
 
     let mut gfx = gfx::Gfx::new();
     let mut surface: Option<egl::Surface> = None;

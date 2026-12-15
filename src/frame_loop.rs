@@ -809,10 +809,14 @@ impl FrameState {
             UiAction::ApplyConfig(new_cfg) => {
                 let need_rescan =
                     new_cfg.photo_dir != self.cfg.photo_dir || new_cfg.order != self.cfg.order;
+                let rot_changed = new_cfg.screen_rotation != self.cfg.screen_rotation;
                 self.net_services
                     .set_coords(new_cfg.weather_lat, new_cfg.weather_lon);
                 self.cfg = new_cfg;
                 self.cfg.save(config_dir);
+                if rot_changed {
+                    set_screen_rotation_async(self.cfg.screen_rotation);
+                }
                 self.web_server.update(
                     self.cfg.web_server_enabled,
                     &self.cfg.photo_dir,
@@ -893,6 +897,13 @@ fn set_screen_brightness_async(val: u8) {
 }
 #[cfg(not(target_os = "android"))]
 fn set_screen_brightness_async(_val: u8) {}
+
+#[cfg(target_os = "android")]
+fn set_screen_rotation_async(rot: crate::config::ScreenRotation) {
+    crate::set_screen_rotation_async(rot);
+}
+#[cfg(not(target_os = "android"))]
+fn set_screen_rotation_async(_rot: crate::config::ScreenRotation) {}
 
 #[cfg(target_os = "android")]
 fn apply_boot_theme_async(theme: crate::config::BootTheme) {

@@ -976,6 +976,36 @@ fn draw_tab_slideshow(
     });
     ui.add_space(10.0);
 
+    // Screen Orientation (Auto accelerometer or fixed rotation lock)
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Screen Rotation")
+                    .size(16.0)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new("Auto uses accelerometer; or lock to a fixed angle")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for rot in [
+                crate::config::ScreenRotation::Deg270,
+                crate::config::ScreenRotation::Deg180,
+                crate::config::ScreenRotation::Deg90,
+                crate::config::ScreenRotation::Deg0,
+                crate::config::ScreenRotation::Auto,
+            ] {
+                pill_toggle(ui, rot.label(), draft_cfg.screen_rotation == rot, || {
+                    draft_cfg.screen_rotation = rot;
+                });
+            }
+        });
+    });
+    ui.add_space(10.0);
+
     // Motion
     ui.horizontal(|ui| {
         ui.label(RichText::new("Motion").size(16.0).color(TEXT_PRIMARY));

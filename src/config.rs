@@ -159,6 +159,35 @@ fn default_boot_theme() -> BootTheme {
     BootTheme::Goldberg
 }
 
+/// Hardware screen rotation policy applied via Android system settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScreenRotation {
+    /// Follow the hardware accelerometer automatically (default).
+    #[default]
+    Auto,
+    /// Lock to 0° (standard landscape).
+    Deg0,
+    /// Lock to 90° (portrait).
+    Deg90,
+    /// Lock to 180° (inverted landscape).
+    Deg180,
+    /// Lock to 270° (inverted portrait).
+    Deg270,
+}
+
+impl ScreenRotation {
+    /// Short label for Settings pills.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Deg0 => "0°",
+            Self::Deg90 => "90°",
+            Self::Deg180 => "180°",
+            Self::Deg270 => "270°",
+        }
+    }
+}
+
 /// Visual contrast / color style for the hero ambient clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ClockStyle {
@@ -319,6 +348,9 @@ pub struct FrameConfig {
     /// ratio would otherwise require excessive cropping to fill the screen.
     #[serde(default = "default_true")]
     pub blurred_fill: bool,
+    /// Screen rotation policy (Auto accelerometer or fixed 0°/90°/180°/270° lock).
+    #[serde(default)]
+    pub screen_rotation: ScreenRotation,
     /// Ken Burns pan-and-zoom strength.
     pub motion: MotionLevel,
     /// Play embedded Motion Photo video clips (Samsung / Google Pixel) once per slide.
@@ -411,6 +443,7 @@ impl Default for FrameConfig {
             transition_secs: DEFAULT_TRANSITION_SECS,
             fit_mode: FitMode::Cover,
             blurred_fill: true,
+            screen_rotation: ScreenRotation::Auto,
             motion: MotionLevel::Normal,
             motion_photos_enabled: true,
             order: OrderMode::DailyRandom,
