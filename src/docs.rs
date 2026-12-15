@@ -331,6 +331,8 @@ pub fn extract_youtube_url(text: &str) -> Option<String> {
 pub fn open_youtube_in_newpipe(url: &str) {
     #[cfg(target_os = "android")]
     {
+        // Android 8.1 `am start` does not recognize `--activity-new-task`;
+        // `-f 0x10000000` is the universal `Intent.FLAG_ACTIVITY_NEW_TASK` flag.
         let args = [
             "0",
             "am",
@@ -341,7 +343,8 @@ pub fn open_youtube_in_newpipe(url: &str) {
             url,
             "-n",
             "org.schabi.newpipe/.RouterActivity",
-            "--activity-new-task",
+            "-f",
+            "0x10000000",
         ];
         if std::process::Command::new("/system/xbin/su")
             .args(args)
