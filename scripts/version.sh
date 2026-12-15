@@ -32,11 +32,16 @@ else
 fi
 
 if [ "${1:-}" = "--cargo" ]; then
+  # cargo-apk packs versionCode as (abi << 24) | (major << 16) | (minor << 8) | patch
+  # where each component must fit in 0..255 and increase monotonically across
+  # days, months, years, and up to 99+ releases/day.
   MM=$(date -u +%m)
   DD=$(date -u +%d)
   SEQ="${VERSION##*.}"
-  PATCH=$((10#$DD * 10 + 10#$SEQ))
-  echo "$((10#$YY)).$((10#$MM)).${PATCH}"
+  MAJOR=$(( (10#$YY - 20) * 12 + 10#$MM ))
+  MINOR=$((10#$DD))
+  PATCH=$((10#$SEQ))
+  echo "${MAJOR}.${MINOR}.${PATCH}"
 else
   echo "$VERSION"
 fi
