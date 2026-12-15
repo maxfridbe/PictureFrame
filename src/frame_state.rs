@@ -109,6 +109,10 @@ pub(crate) struct FrameState {
     pub should_quit: bool,
 
     pub start_time: Instant,
+    /// Current animated strength (`0.0..=1.0`) of the warm Night Mode gamut filter.
+    pub night_filter_strength: f32,
+    /// Last backlight brightness value pushed to Android so night auto-dim only runs on changes.
+    pub last_applied_brightness: Option<u8>,
     /// Only read by the native entry loops (`android_main`, Linux, web tick).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub last_tick: Instant,
@@ -205,6 +209,8 @@ impl FrameState {
             pinch_suppress_until_all_up: false,
             should_quit: false,
             start_time: Instant::now(),
+            night_filter_strength: 0.0,
+            last_applied_brightness: None,
             last_tick: Instant::now(),
         }
     }

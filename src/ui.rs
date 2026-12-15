@@ -1097,6 +1097,126 @@ fn draw_tab_display(
 
     ui.add_space(10.0);
 
+    // Night Mode (warm ~2700K color gamut shift / blue-light filter)
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Night Mode (Warm Gamut)")
+                    .size(16.0)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new("Shifts screen to warm ~2700K amber colors at night")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for mode in [
+                crate::config::NightMode::AlwaysOn,
+                crate::config::NightMode::Auto,
+                crate::config::NightMode::Off,
+            ] {
+                pill_toggle(ui, mode.label(), draft_cfg.night_mode == mode, || {
+                    draft_cfg.night_mode = mode;
+                });
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Auto-Dim at Night toggle + schedule & night brightness
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Dim at Night")
+                    .size(16.0)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new("Automatically lower backlight during night hours")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pill_toggle(ui, "Off", !draft_cfg.night_dim_enabled, || {
+                draft_cfg.night_dim_enabled = false;
+            });
+            pill_toggle(ui, "On", draft_cfg.night_dim_enabled, || {
+                draft_cfg.night_dim_enabled = true;
+            });
+        });
+    });
+
+    if draft_cfg.night_dim_enabled || draft_cfg.night_mode == crate::config::NightMode::Auto {
+        let fmt_hr = |h: u8| -> String {
+            let h12 = match h % 12 {
+                0 => 12,
+                n => n,
+            };
+            let ap = if h < 12 { "AM" } else { "PM" };
+            format!("{h12} {ap}")
+        };
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Night hours:").size(14.0).color(TEXT_MUTED));
+            if ui.small_button(" - ").clicked() {
+                draft_cfg.night_start_hour = (draft_cfg.night_start_hour + 23) % 24;
+            }
+            ui.label(
+                RichText::new(fmt_hr(draft_cfg.night_start_hour))
+                    .size(14.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if ui.small_button(" + ").clicked() {
+                draft_cfg.night_start_hour = (draft_cfg.night_start_hour + 1) % 24;
+            }
+            ui.label(RichText::new("to").size(14.0).color(TEXT_MUTED));
+            if ui.small_button("  -  ").clicked() {
+                draft_cfg.night_end_hour = (draft_cfg.night_end_hour + 23) % 24;
+            }
+            ui.label(
+                RichText::new(fmt_hr(draft_cfg.night_end_hour))
+                    .size(14.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if ui.small_button("  +  ").clicked() {
+                draft_cfg.night_end_hour = (draft_cfg.night_end_hour + 1) % 24;
+            }
+        });
+    }
+
+    if draft_cfg.night_dim_enabled {
+        let mut nb_pct = ((draft_cfg.night_brightness as f32 / 255.0) * 100.0).round() as u32;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Night Brightness  ({nb_pct}%)"))
+                    .size(14.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Slider::new(&mut nb_pct, 4..=60).show_value(false))
+                    .changed()
+                {
+                    let val = ((nb_pct as f32 / 100.0) * 255.0).round().clamp(10.0, 155.0) as u8;
+                    draft_cfg.night_brightness = val;
+                    if val.abs_diff(ui_state.last_brightness_sent) >= 3 {
+                        ui_state.last_brightness_sent = val;
+                        action = Some(UiAction::SetBrightness(val));
+                    }
+                }
+            });
+        });
+    }
+
+    ui.add_space(10.0);
+
     // Live Interface Scale slider + presets (helpful on 4K/HiDPI screens)
     let mut scale_pct = (draft_cfg.ui_scale * 100.0).round() as u32;
     ui.horizontal(|ui| {

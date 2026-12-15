@@ -364,6 +364,56 @@ impl FrameState {
             self.raw_input.events.clear();
         }
 
+        // Apply Night Mode warm color gamut shift & scheduled night auto-dimming.
+        {
+            use chrono::{DateTime, FixedOffset, Timelike};
+            let unix_secs = net_snap.ntp.now_unix_secs();
+            let offset = FixedOffset::east_opt(self.cfg.tz_offset_hours * 3600)
+                .unwrap_or_else(|| FixedOffset::west_opt(6 * 3600).unwrap());
+            let local_hour = DateTime::from_timestamp(unix_secs, 0)
+                .unwrap_or_default()
+                .with_timezone(&offset)
+                .hour() as u8;
+            // Preview live from draft_cfg while Settings modal is open.
+            let active_cfg = if self.overlay_mode == OverlayMode::Settings {
+                &self.draft_cfg
+            } else {
+                &self.cfg
+            };
+            let in_night = crate::config::is_night_window(
+                local_hour,
+                active_cfg.night_start_hour,
+                active_cfg.night_end_hour,
+            );
+            let want_night_filter = match active_cfg.night_mode {
+                crate::config::NightMode::Off => false,
+                crate::config::NightMode::Auto => in_night,
+                crate::config::NightMode::AlwaysOn => true,
+            };
+            let target_strength = if want_night_filter { 1.0_f32 } else { 0.0_f32 };
+            let step = (dt * 0.9).min(1.0);
+            if self.night_filter_strength < target_strength {
+                self.night_filter_strength = (self.night_filter_strength + step).min(target_strength);
+            } else if self.night_filter_strength > target_strength {
+                self.night_filter_strength = (self.night_filter_strength - step).max(target_strength);
+            }
+            if let Some(renderer) = gfx.renderer.as_ref() {
+                renderer.apply_night_filter(width, height, self.night_filter_strength);
+            }
+
+            if self.overlay_mode != OverlayMode::Settings {
+                let target_bri = if self.cfg.night_dim_enabled && in_night {
+                    self.cfg.night_brightness
+                } else {
+                    self.cfg.brightness
+                };
+                if self.last_applied_brightness != Some(target_bri) {
+                    self.last_applied_brightness = Some(target_bri);
+                    set_screen_brightness_async(target_bri);
+                }
+            }
+        }
+
         // Region D: translate widget clicks and gestures into UI actions.
         if ui_action == UiAction::None {
             match widget_action {
@@ -588,6 +638,7 @@ impl FrameState {
             }
             UiAction::SetBrightness(val) => {
                 self.cfg.brightness = val;
+                self.last_applied_brightness = Some(val);
                 set_screen_brightness_async(val);
             }
             UiAction::SetUiScale(val) => {
@@ -818,6 +869,7 @@ impl FrameState {
                     .set_coords(new_cfg.weather_lat, new_cfg.weather_lon);
                 self.cfg = new_cfg;
                 self.cfg.save(config_dir);
+                self.last_applied_brightness = None;
                 if rot_changed {
                     set_screen_rotation_async(self.cfg.screen_rotation);
                 }

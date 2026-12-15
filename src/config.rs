@@ -159,6 +159,44 @@ fn default_boot_theme() -> BootTheme {
     BootTheme::Goldberg
 }
 
+/// Warm color gamut shift (blue-light filter) policy for comfortable nighttime viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NightMode {
+    /// Disabled (full daytime color gamut).
+    Off,
+    /// Automatically shift to a warm ~2700K gamut during the configured night window (default).
+    #[default]
+    Auto,
+    /// Always keep the warm night gamut active.
+    AlwaysOn,
+}
+
+impl NightMode {
+    /// Short label for Settings pills.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::AlwaysOn => "On",
+        }
+    }
+}
+
+/// Returns `true` when `hour` (`0..=23`) falls inside the `[start, end)` night window,
+/// properly handling overnight wrap-around (e.g. `22..7`).
+pub fn is_night_window(hour: u8, start: u8, end: u8) -> bool {
+    let h = hour % 24;
+    let s = start % 24;
+    let e = end % 24;
+    if s == e {
+        false
+    } else if s < e {
+        h >= s && h < e
+    } else {
+        h >= s || h < e
+    }
+}
+
 /// Hardware screen rotation policy applied via Android system settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ScreenRotation {
@@ -292,6 +330,18 @@ fn default_brightness() -> u8 {
     200
 }
 
+fn default_night_start() -> u8 {
+    22
+}
+
+fn default_night_end() -> u8 {
+    7
+}
+
+fn default_night_brightness() -> u8 {
+    40
+}
+
 fn default_tv_ip() -> String {
     "192.168.50.100".to_owned()
 }
@@ -374,6 +424,21 @@ pub struct FrameConfig {
     /// Display backlight brightness (`25..=255`).
     #[serde(default = "default_brightness")]
     pub brightness: u8,
+    /// Automatically dim the backlight during the night window (`night_start_hour..night_end_hour`).
+    #[serde(default = "default_true")]
+    pub night_dim_enabled: bool,
+    /// Local hour (`0..=23`) when night dimming and Auto night mode begin (default `22` = 10 PM).
+    #[serde(default = "default_night_start")]
+    pub night_start_hour: u8,
+    /// Local hour (`0..=23`) when night dimming and Auto night mode end (default `7` = 7 AM).
+    #[serde(default = "default_night_end")]
+    pub night_end_hour: u8,
+    /// Backlight brightness (`10..=150`) used while night dimming is active (default `40`).
+    #[serde(default = "default_night_brightness")]
+    pub night_brightness: u8,
+    /// Warm ~2700K color gamut shift (blue-light filter) policy.
+    #[serde(default)]
+    pub night_mode: NightMode,
     /// User interface scale multiplier (`0.5..=3.0`, default `1.0`).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
@@ -455,6 +520,11 @@ impl Default for FrameConfig {
             weather_lon: default_lon(),
             weather_zip: default_zip(),
             brightness: default_brightness(),
+            night_dim_enabled: true,
+            night_start_hour: default_night_start(),
+            night_end_hour: default_night_end(),
+            night_brightness: default_night_brightness(),
+            night_mode: NightMode::Auto,
             ui_scale: default_ui_scale(),
             tz_offset_hours: default_tz_offset(),
             hidden_photos: Vec::new(),
@@ -590,5 +660,31 @@ pub fn mdns_slug_from_name(name: &str) -> String {
         "pictureframe".to_owned()
     } else {
         trimmed.chars().take(48).collect()
+    }
+}
+
+#[cfg(test)]
+mod night_tests {
+    use super::*;
+
+    #[test]
+    fn night_window_handles_overnight_and_daytime_ranges() {
+        // Overnight 22:00..07:00
+        assert!(is_night_window(22, 22, 7));
+        assert!(is_night_window(23, 22, 7));
+        assert!(is_night_window(0, 22, 7));
+        assert!(is_night_window(6, 22, 7));
+        assert!(!is_night_window(7, 22, 7));
+        assert!(!is_night_window(12, 22, 7));
+        assert!(!is_night_window(21, 22, 7));
+
+        // Same-day 01:00..05:00
+        assert!(is_night_window(1, 1, 5));
+        assert!(is_night_window(4, 1, 5));
+        assert!(!is_night_window(5, 1, 5));
+        assert!(!is_night_window(0, 1, 5));
+
+        // Equal start/end means disabled
+        assert!(!is_night_window(22, 22, 22));
     }
 }

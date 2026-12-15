@@ -72,6 +72,18 @@ void main() {
 }
 "#;
 
+/// Multiplicative warm color-gamut shift shader for Night Mode (GLES 2.0 / GLSL ES 1.00).
+/// Rendered over the final framebuffer with `GL_DST_COLOR, GL_ZERO` so pure blacks stay pure
+/// black while whites and photos shift smoothly to a ~2700K eye-friendly warm amber gamut.
+const NIGHT_FRAG_SRC: &str = r#"
+precision mediump float;
+uniform vec3 u_tint;
+
+void main() {
+    gl_FragColor = vec4(u_tint, 1.0);
+}
+"#;
+
 /// Aspect-ratio mismatch above which `FitMode::Cover` switches to blurred reflection fill.
 const BLURRED_FILL_COVER_THRESHOLD: f32 = 1.35;
 
@@ -360,6 +372,11 @@ pub struct SlideRenderer {
     u_dim: Option<glow::UniformLocation>,
     clock_fbo: glow::Framebuffer,
     clock_tex: glow::Texture,
+    night_program: glow::Program,
+    night_a_pos: u32,
+    night_u_scale: Option<glow::UniformLocation>,
+    night_u_offset: Option<glow::UniformLocation>,
+    night_u_tint: Option<glow::UniformLocation>,
 }
 
 impl SlideRenderer {
@@ -368,6 +385,13 @@ impl SlideRenderer {
         // SAFETY: `gl` is bound to a current GLES 2.0 context on this thread.
         unsafe {
             let program = compile_program(&gl, VERT_SRC, FRAG_SRC)?;
+            let night_program = compile_program(&gl, VERT_SRC, NIGHT_FRAG_SRC)?;
+            let night_a_pos = gl
+                .get_attrib_location(night_program, "a_pos")
+                .ok_or_else(|| anyhow::anyhow!("missing night shader attribute a_pos"))?;
+            let night_u_scale = gl.get_uniform_location(night_program, "u_scale");
+            let night_u_offset = gl.get_uniform_location(night_program, "u_offset");
+            let night_u_tint = gl.get_uniform_location(night_program, "u_tint");
             let vbo = gl
                 .create_buffer()
                 .map_err(|e| anyhow::anyhow!("glCreateBuffer failed: {e}"))?;
@@ -457,6 +481,11 @@ impl SlideRenderer {
                 u_dim,
                 clock_fbo,
                 clock_tex,
+                night_program,
+                night_a_pos,
+                night_u_scale,
+                night_u_offset,
+                night_u_tint,
             })
         }
     }
@@ -649,6 +678,45 @@ impl SlideRenderer {
             gl.disable_vertex_attrib_array(self.a_uv);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.use_program(None);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+    }
+
+    /// Applies a hardware-accelerated multiplicative warm color gamut shift (~2700K Night Mode)
+    /// over the entire framebuffer after slides and UI widgets have been rendered.
+    pub fn apply_night_filter(&self, screen_w: i32, screen_h: i32, strength: f32) {
+        let s = strength.clamp(0.0, 1.0);
+        if s <= 0.001 {
+            return;
+        }
+        // Multiplicative RGB scale: red stays 1.0, green gently softens -18%, blue drops -56%
+        // for a warm ~2700K night-light gamut that preserves black levels and contrast.
+        let r = 1.0_f32;
+        let g = 1.0 - 0.18 * s;
+        let b = 1.0 - 0.56 * s;
+        let gl = &self.gl;
+        // SAFETY: `gl` is bound to the current GLES 2.0 context with valid `night_program` and `vbo`.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::DST_COLOR, glow::ZERO);
+
+            gl.use_program(Some(self.night_program));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.enable_vertex_attrib_array(self.night_a_pos);
+            gl.vertex_attrib_pointer_f32(self.night_a_pos, 2, glow::FLOAT, false, VERT_STRIDE, 0);
+            gl.uniform_2_f32(self.night_u_scale.as_ref(), 1.0, 1.0);
+            gl.uniform_2_f32(self.night_u_offset.as_ref(), 0.0, 0.0);
+            gl.uniform_3_f32(self.night_u_tint.as_ref(), r, g, b);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+            gl.disable_vertex_attrib_array(self.night_a_pos);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.use_program(None);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
