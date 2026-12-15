@@ -229,7 +229,7 @@ impl FrameState {
             }
 
         // Collect completed background decodes into their respective slots.
-        if let Some((slot, decoded_res)) = self.queue.try_recv() {
+        if let Some((slot, path, decoded_res)) = self.queue.try_recv() {
             match decoded_res {
                 Ok(decoded) => {
                     self.last_error = None;
@@ -240,11 +240,10 @@ impl FrameState {
                     }
                 }
                 Err(err) => {
-                    alog(&format!("Decode error ({slot:?}, skipping): {err}"));
+                    alog(&format!("Decode error ({slot:?}, evicting {}): {err}", path.display()));
                     self.last_error = Some(err);
-                    if slot == DecodeSlot::Current && self.queue.len() > 1 {
-                        self.queue.advance_index();
-                    }
+                    // Evict the unreadable file from the queue so Current/Next/Prev never retry it in a tight loop.
+                    self.queue.evict_path(&path);
                 }
             }
         }

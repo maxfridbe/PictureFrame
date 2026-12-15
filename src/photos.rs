@@ -87,6 +87,8 @@ pub struct DecodeResponse {
     pub generation: u64,
     /// Target slide slot.
     pub slot: DecodeSlot,
+    /// Path that was decoded (used to evict corrupt files on error).
+    pub path: PathBuf,
     /// Decoded image or error string.
     pub result: Result<DecodedPhoto, String>,
 }
@@ -438,6 +440,50 @@ impl PhotoQueue {
         }
     }
 
+    /// Evicts a corrupt or unreadable photo path while preserving the current slide.
+    ///
+    /// Adjusts `current_idx` and `random_pos` so that evicting `Prev` or `Next` never shifts
+    /// the active slide, while evicting `Current` advances cleanly to the next valid photo.
+    pub fn evict_path(&mut self, path: &Path) {
+        self.bump_generation();
+
+        let removed_before_curr = self
+            .paths
+            .iter()
+            .take(self.current_idx)
+            .filter(|p| p.as_path() == path)
+            .count();
+        self.paths.retain(|p| p.as_path() != path);
+        if self.paths.is_empty() {
+            self.current_idx = 0;
+        } else {
+            self.current_idx =
+                self.current_idx.saturating_sub(removed_before_curr) % self.paths.len();
+        }
+
+        let removed_before_rpos = self
+            .random_chain
+            .iter()
+            .take(self.random_pos)
+            .filter(|p| p.as_path() == path)
+            .count();
+        self.random_chain.retain(|p| p.as_path() != path);
+        if self.random_chain.is_empty() {
+            self.random_pos = 0;
+            if self.order == OrderMode::ConstantlyRandom {
+                self.ensure_random_next();
+            }
+        } else {
+            self.random_pos = self
+                .random_pos
+                .saturating_sub(removed_before_rpos)
+                .min(self.random_chain.len() - 1);
+            if self.order == OrderMode::ConstantlyRandom {
+                self.ensure_random_next();
+            }
+        }
+    }
+
     /// Returns the total number of queued photos.
     pub fn len(&self) -> usize {
         self.paths.len()
@@ -569,6 +615,7 @@ impl PhotoQueue {
             self.web_resp = Some(DecodeResponse {
                 generation,
                 slot,
+                path,
                 result,
             });
         }
@@ -584,14 +631,14 @@ impl PhotoQueue {
     }
 
     /// Polls for a completed background decode without blocking.
-    pub fn try_recv(&mut self) -> Option<(DecodeSlot, Result<DecodedPhoto, String>)> {
+    pub fn try_recv(&mut self) -> Option<(DecodeSlot, PathBuf, Result<DecodedPhoto, String>)> {
         #[cfg(target_arch = "wasm32")]
         if let Some(resp) = self.web_resp.take() {
             if resp.generation != self.generation {
                 return None;
             }
             self.in_flight = None;
-            return Some((resp.slot, resp.result));
+            return Some((resp.slot, resp.path, resp.result));
         }
         #[cfg(not(target_arch = "wasm32"))]
         while let Ok(resp) = self.rx.try_recv() {
@@ -599,7 +646,7 @@ impl PhotoQueue {
                 continue;
             }
             self.in_flight = None;
-            return Some((resp.slot, resp.result));
+            return Some((resp.slot, resp.path, resp.result));
         }
         None
     }
@@ -621,6 +668,7 @@ fn decoder_loop(
             .send(DecodeResponse {
                 generation: req.generation,
                 slot: req.slot,
+                path: req.path,
                 result,
             })
             .is_err()
@@ -1236,5 +1284,52 @@ mod order_tests {
             let expected = &seen[seen.len() - 1 - step];
             assert_eq!(q.current_path().unwrap(), expected.as_path());
         }
+    }
+
+    #[test]
+    fn evict_path_preserves_current_slide_for_prev_and_next() {
+        let mut q = test_queue(
+            &["a.jpg", "b.jpg", "c.jpg", "d.jpg"],
+            OrderMode::Sequential,
+        );
+        q.advance_index(); // current = b.jpg (idx 1), prev = a.jpg, next = c.jpg
+        assert_eq!(q.current_path().unwrap(), Path::new("b.jpg"));
+
+        // Evicting corrupt Next (c.jpg) keeps current on b.jpg and moves Next to d.jpg.
+        q.evict_path(Path::new("c.jpg"));
+        assert_eq!(q.current_path().unwrap(), Path::new("b.jpg"));
+        assert_eq!(q.slot_path(DecodeSlot::Next).unwrap(), PathBuf::from("d.jpg"));
+
+        // Evicting corrupt Prev (a.jpg) keeps current on b.jpg (idx shifts 1 -> 0).
+        q.evict_path(Path::new("a.jpg"));
+        assert_eq!(q.current_path().unwrap(), Path::new("b.jpg"));
+        assert_eq!(q.slot_path(DecodeSlot::Next).unwrap(), PathBuf::from("d.jpg"));
+
+        // Evicting Current (b.jpg) advances cleanly to d.jpg.
+        q.evict_path(Path::new("b.jpg"));
+        assert_eq!(q.current_path().unwrap(), Path::new("d.jpg"));
+        assert_eq!(q.len(), 1);
+
+        // Evicting the last remaining photo leaves the queue empty without panicking.
+        q.evict_path(Path::new("d.jpg"));
+        assert!(q.is_empty());
+        assert!(q.current_path().is_none());
+    }
+
+    #[test]
+    fn evict_path_replaces_corrupt_next_in_constantly_random() {
+        let mut q = test_queue(
+            &["a.jpg", "b.jpg", "c.jpg"],
+            OrderMode::ConstantlyRandom,
+        );
+        let curr = q.current_path().unwrap().to_path_buf();
+        let bad_next = q.slot_path(DecodeSlot::Next).unwrap();
+        assert_ne!(curr, bad_next);
+
+        q.evict_path(&bad_next);
+        assert_eq!(q.current_path().unwrap(), curr.as_path());
+        let new_next = q.slot_path(DecodeSlot::Next).unwrap();
+        assert_ne!(new_next, bad_next);
+        assert_eq!(q.len(), 2);
     }
 }
