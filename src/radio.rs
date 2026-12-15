@@ -354,7 +354,8 @@ fn take_pending_radio_url() -> Option<String> {
     PENDING_RADIO_URL.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// Web playback helper: returns the shared HTMLAudioElement, creating it once.
+/// Web playback helper: returns the shared HTMLAudioElement, creating it once
+/// with reusable `error` and `playing` diagnostic listeners.
 #[cfg(target_arch = "wasm32")]
 fn audio_element() -> Option<web_sys::HtmlAudioElement> {
     AUDIO.with(|cell| {
@@ -365,6 +366,38 @@ fn audio_element() -> Option<web_sys::HtmlAudioElement> {
         let el = document.create_element("audio").ok()?;
         let audio = el.dyn_into::<web_sys::HtmlAudioElement>().ok()?;
         audio.set_preload("none");
+
+        // Attach reusable (non-once) listeners once for the lifetime of the shared element.
+        let err_cb = wasm_bindgen::prelude::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(
+            move |_: wasm_bindgen::JsValue| {
+                if let Some(a) = AUDIO.with(|c| c.borrow().clone())
+                    && let Some(err) = a.error()
+                {
+                    log::warn!(
+                        "Web radio audio error code={} msg={}",
+                        err.code() as i32,
+                        err.message()
+                    );
+                }
+            },
+        );
+        let _ = audio.add_event_listener_with_callback(
+            "error",
+            err_cb.as_ref().unchecked_ref::<js_sys::Function>(),
+        );
+        err_cb.forget();
+
+        let playing_cb = wasm_bindgen::prelude::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(
+            move |_: wasm_bindgen::JsValue| {
+                log::info!("Web radio audio playing");
+            },
+        );
+        let _ = audio.add_event_listener_with_callback(
+            "playing",
+            playing_cb.as_ref().unchecked_ref::<js_sys::Function>(),
+        );
+        playing_cb.forget();
+
         *cell.borrow_mut() = Some(audio.clone());
         Some(audio)
     })
@@ -377,42 +410,27 @@ fn web_audio_set(url: Option<&str>, volume_pct: u32) {
     audio.set_volume((volume_pct as f64 / 100.0).clamp(0.0, 1.0));
     match url {
         Some(url) => {
-            // Diagnostic: probe codec support and log load errors with codes.
-            let mpeg = audio.can_play_type("audio/mpeg");
-            web_sys::console::error_1(&format!("pf: radio canPlayType(audio/mpeg)={mpeg:?}").into());
-            let err_log = wasm_bindgen::prelude::Closure::once_into_js(|_: wasm_bindgen::JsValue| {
-                if let Some(audio) = audio_element()
-                    && let Some(err) = audio.error() {
-                        web_sys::console::error_1(
-                            &format!(
-                                "pf: radio audio error code={} msg={}",
-                                err.code() as i32,
-                                err.message()
-                            )
-                            .into(),
-                        );
-                    }
-            });
-            let _ = audio.add_event_listener_with_callback(
-                "error",
-                err_log.as_ref().unchecked_ref::<js_sys::Function>(),
-            );
             audio.set_src(url);
-            // Diagnostic: log when the browser actually starts rendering audio.
-            let playing_log = wasm_bindgen::prelude::Closure::once_into_js(|_: wasm_bindgen::JsValue| {
-                web_sys::console::error_1(&"pf: radio audio playing".into());
-            });
-            let _ = audio.add_event_listener_with_callback(
-                "playing",
-                playing_log.as_ref().unchecked_ref::<js_sys::Function>(),
-            );
-            if let Err(e) = audio.play() {
-                log::warn!("HTMLAudioElement play failed: {e:?}");
+            audio.load();
+            match audio.play() {
+                Ok(promise) => {
+                    // Consume the returned Promise so autoplay/codec/abort rejections never
+                    // surface as unhandledrejection errors in the browser console.
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
+                            log::warn!("HTMLAudioElement play rejected: {err:?}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    log::warn!("HTMLAudioElement play failed: {e:?}");
+                }
             }
         }
         None => {
             let _ = audio.pause();
-            audio.set_src("");
+            let _ = audio.remove_attribute("src");
+            audio.load();
         }
     }
 }
@@ -422,7 +440,8 @@ fn web_audio_set(url: Option<&str>, volume_pct: u32) {
 fn web_audio_stop() {
     if let Some(audio) = audio_element() {
         let _ = audio.pause();
-        audio.set_src("");
+        let _ = audio.remove_attribute("src");
+        audio.load();
     }
 }
 
