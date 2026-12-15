@@ -443,6 +443,10 @@ impl FrameState {
                             self.cfg.widgets.timer_widget = false;
                             true
                         }
+                        "alarm" => {
+                            self.cfg.widgets.alarm_widget = false;
+                            true
+                        }
                         "goes_east" => {
                             self.cfg.widgets.goes_east = false;
                             true

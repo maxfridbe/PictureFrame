@@ -25,7 +25,8 @@ use crate::photos::PhotoDate;
 use crate::quickshare::{ConversionStatus, PendingQuickShare};
 use crate::radio::RadioStatus;
 use crate::techhurts::{
-    CalculatorState, GoesInspector, SatelliteWidgets, draw_timer_dial, send_tv_remote_key,
+    CalculatorState, GoesInspector, SatelliteWidgets, draw_alarm_dial, draw_timer_dial,
+    send_tv_remote_key,
 };
 use crate::webserver::PendingPair;
 
@@ -194,6 +195,203 @@ impl CountdownTimer {
     /// Whether the timer has finished and is alerting.
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+}
+
+/// Persisted alarm clock settings stored in `<photo_dir>/alarm.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAlarm {
+    hour: u8,
+    minute: u8,
+    enabled: bool,
+    repeat_daily: bool,
+}
+
+/// Interactive daily/one-shot alarm clock widget state that works like [`CountdownTimer`].
+#[derive(Debug)]
+pub struct ClockAlarm {
+    /// Target alarm hour (`0..=23`).
+    hour: u8,
+    /// Target alarm minute (`0..=59`).
+    minute: u8,
+    /// Whether the alarm is armed.
+    enabled: bool,
+    /// When `true`, alarm stays armed after firing (daily); when `false`, disarms after firing once.
+    repeat_daily: bool,
+    /// Set to `true` when the alarm triggers until silenced or snoozed.
+    ringing: bool,
+    /// Optional snooze target `(hour, minute)` set by tapping Snooze.
+    snooze_until: Option<(u8, u8)>,
+    /// Last `(year, month, day, hour, minute)` that fired, preventing duplicate triggers in the same minute.
+    last_fired_key: Option<(i32, u32, u32, u8, u8)>,
+    /// Persistence file path (`<photo_dir>/alarm.json`).
+    save_path: PathBuf,
+}
+
+impl ClockAlarm {
+    /// Loads persisted alarm state from `<photo_dir>/alarm.json`, defaulting to `07:00` (off, daily).
+    pub fn load(photo_dir: &str) -> Self {
+        let save_path = Path::new(photo_dir).join("alarm.json");
+        let persisted = fs::read_to_string(&save_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedAlarm>(&s).ok());
+        let (hour, minute, enabled, repeat_daily) = persisted
+            .map(|p| (p.hour % 24, p.minute % 60, p.enabled, p.repeat_daily))
+            .unwrap_or((7, 0, false, true));
+        Self {
+            hour,
+            minute,
+            enabled,
+            repeat_daily,
+            ringing: false,
+            snooze_until: None,
+            last_fired_key: None,
+            save_path,
+        }
+    }
+
+    /// Updates the persistence path when the photo directory changes.
+    pub fn set_photo_dir(&mut self, photo_dir: &str) {
+        self.save_path = Path::new(photo_dir).join("alarm.json");
+    }
+
+    fn save(&self) {
+        let data = PersistedAlarm {
+            hour: self.hour,
+            minute: self.minute,
+            enabled: self.enabled,
+            repeat_daily: self.repeat_daily,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&data) {
+            let _ = fs::write(&self.save_path, json);
+        }
+    }
+
+    /// Adjusts the alarm hour by `delta` (wrapping `0..=23`) and arms the alarm.
+    pub fn step_hours(&mut self, delta: i32) {
+        self.hour = (self.hour as i32 + delta).rem_euclid(24) as u8;
+        self.enabled = true;
+        self.snooze_until = None;
+        self.last_fired_key = None;
+        self.save();
+    }
+
+    /// Adjusts the alarm minute by `delta` (wrapping hours as needed) and arms the alarm.
+    pub fn step_minutes(&mut self, delta: i32) {
+        let total = (self.hour as i32 * 60 + self.minute as i32 + delta).rem_euclid(24 * 60);
+        self.hour = (total / 60) as u8;
+        self.minute = (total % 60) as u8;
+        self.enabled = true;
+        self.snooze_until = None;
+        self.last_fired_key = None;
+        self.save();
+    }
+
+    /// Toggles whether the alarm is armed.
+    pub fn toggle_enabled(&mut self) {
+        self.enabled = !self.enabled;
+        if !self.enabled {
+            self.ringing = false;
+            self.snooze_until = None;
+        } else {
+            self.last_fired_key = None;
+        }
+        self.save();
+    }
+
+    /// Toggles between Daily repeat and Once.
+    pub fn toggle_repeat(&mut self) {
+        self.repeat_daily = !self.repeat_daily;
+        self.save();
+    }
+
+    /// Silences a ringing alarm and clears any pending snooze.
+    pub fn dismiss(&mut self) {
+        self.ringing = false;
+        self.snooze_until = None;
+    }
+
+    /// Silences a ringing alarm and schedules a snooze `mins` minutes from `now`.
+    pub fn snooze(&mut self, now: &DateTime<FixedOffset>, mins: i32) {
+        self.ringing = false;
+        let total = (now.hour() as i32 * 60 + now.minute() as i32 + mins).rem_euclid(24 * 60);
+        self.snooze_until = Some(((total / 60) as u8, (total % 60) as u8));
+    }
+
+    /// Polls the current local clock and triggers the alarm when the target minute arrives.
+    pub fn poll(&mut self, now: &DateTime<FixedOffset>) {
+        if self.ringing {
+            return;
+        }
+        let cur_h = now.hour() as u8;
+        let cur_m = now.minute() as u8;
+        let key = (now.year(), now.month(), now.day(), cur_h, cur_m);
+        if self.last_fired_key == Some(key) {
+            return;
+        }
+        if let Some((sh, sm)) = self.snooze_until {
+            if cur_h == sh && cur_m == sm {
+                self.snooze_until = None;
+                self.ringing = true;
+                self.last_fired_key = Some(key);
+            }
+            return;
+        }
+        if self.enabled && cur_h == self.hour && cur_m == self.minute {
+            self.ringing = true;
+            self.last_fired_key = Some(key);
+            if !self.repeat_daily {
+                self.enabled = false;
+                self.save();
+            }
+        }
+    }
+
+    /// Whether the alarm is currently ringing and unacknowledged.
+    pub fn is_ringing(&self) -> bool {
+        self.ringing
+    }
+
+    /// Returns a 12-hour formatted alarm time string (e.g. `"7:00 AM"`).
+    pub fn formatted_time(&self) -> String {
+        let (h, m) = self.snooze_until.unwrap_or((self.hour, self.minute));
+        let h12 = match h % 12 {
+            0 => 12,
+            n => n,
+        };
+        let ampm = if h < 12 { "AM" } else { "PM" };
+        format!("{h12}:{m:02} {ampm}")
+    }
+
+    /// Returns a concise status subtitle showing countdown to next ring.
+    pub fn status_label(&self, now: &DateTime<FixedOffset>) -> String {
+        if self.ringing {
+            return "ALARM!".to_owned();
+        }
+        let target = if let Some(s) = self.snooze_until {
+            Some((s, true))
+        } else if self.enabled {
+            Some(((self.hour, self.minute), false))
+        } else {
+            None
+        };
+        let Some(((th, tm), is_snooze)) = target else {
+            return "Off".to_owned();
+        };
+        let cur_mins = now.hour() as i32 * 60 + now.minute() as i32;
+        let tgt_mins = th as i32 * 60 + tm as i32;
+        let mut diff = tgt_mins - cur_mins;
+        if diff <= 0 {
+            diff += 24 * 60;
+        }
+        let hrs = diff / 60;
+        let mins = diff % 60;
+        let prefix = if is_snooze { "Snooze " } else { "In " };
+        if hrs > 0 {
+            format!("{prefix}{hrs}h {mins:02}m")
+        } else {
+            format!("{prefix}{mins}m")
+        }
     }
 }
 
@@ -562,6 +760,7 @@ pub struct WidgetState {
     feed: WidgetFeed,
     metrics: SystemMetrics,
     timer: CountdownTimer,
+    alarm: ClockAlarm,
     satellites: SatelliteWidgets,
     goes_inspector: GoesInspector,
     calc: CalculatorState,
@@ -614,6 +813,7 @@ impl WidgetState {
             feed: WidgetFeed::default(),
             metrics: read_system_metrics(),
             timer: CountdownTimer::default(),
+            alarm: ClockAlarm::load(photo_dir),
             satellites: SatelliteWidgets::start(),
             goes_inspector: GoesInspector::default(),
             calc: CalculatorState::default(),
@@ -649,9 +849,9 @@ impl WidgetState {
         state
     }
 
-    /// Returns whether the countdown timer is currently alarming (finished & unacknowledged).
+    /// Returns whether the countdown timer or alarm clock is currently alarming (unacknowledged).
     pub fn is_timer_alarming(&self) -> bool {
-        self.timer.is_finished()
+        self.timer.is_finished() || self.alarm.is_ringing()
     }
 
     /// Returns whether the fullscreen GOES East satellite inspector or PDF viewer is open (for 2-finger pinch).
@@ -821,6 +1021,7 @@ impl WidgetState {
     /// Updates the watched directory when the user changes `photo_dir`.
     pub fn set_photo_dir(&mut self, photo_dir: &str) {
         self.feed_path = Path::new(photo_dir).join("widgets.json");
+        self.alarm.set_photo_dir(photo_dir);
         self.last_mtime = None;
         self.last_poll = Instant::now().checked_sub(FEED_POLL_INTERVAL).unwrap_or_else(Instant::now);
         self.poll_if_due();
@@ -979,6 +1180,7 @@ impl WidgetState {
             .unwrap_or_else(|| FixedOffset::west_opt(6 * 3600).unwrap());
         let now_utc = DateTime::from_timestamp(unix_secs, 0).unwrap_or_default();
         let now_local = now_utc.with_timezone(&offset);
+        self.alarm.poll(&now_local);
 
         // Subtle edge scrims only when top/bottom bars are explicitly enabled.
         let bg = ctx.layer_painter(egui::LayerId::new(
@@ -1390,6 +1592,95 @@ impl WidgetState {
                 self.card_rects.insert(id, resp.response.rect);
                 self.drag_rects.insert("timer".to_owned(), resp.response.rect);
                 if !widget_positions.contains_key("timer") {
+                    rail_y += resp.response.rect.height() + 8.0;
+                }
+            }
+
+            // 3b1. Daily / One-Shot Alarm Clock Widget (stays lit while armed or ringing)
+            if toggles.alarm_widget {
+                let id = egui::Id::new("card_alarm");
+                let touch_reveal = self.card_reveal_alpha(id, dt);
+                let armed = self.alarm.enabled || self.alarm.snooze_until.is_some();
+                let ringing = self.alarm.is_ringing();
+                let reveal = if armed || ringing { 1.0 } else { touch_reveal };
+                let fill = if ringing {
+                    Color32::from_rgba_unmultiplied(154, 52, 18, 210)
+                } else {
+                    scaled_fill(18, 42, 68, 175, reveal)
+                };
+                let dragging = self.drag_active_key.as_deref() == Some("alarm");
+                let pos = widget_positions
+                    .get("alarm")
+                    .map(|p| Pos2::new(p[0], p[1]))
+                    .unwrap_or(Pos2::new(rail_x, rail_y));
+                let (disp_h, disp_m) = self
+                    .alarm
+                    .snooze_until
+                    .unwrap_or((self.alarm.hour, self.alarm.minute));
+                let status_lbl = self.alarm.status_label(&now_local);
+                let repeat_lbl = if self.alarm.repeat_daily {
+                    "Daily"
+                } else {
+                    "Once"
+                };
+                let on_lbl = if armed { "ON" } else { "OFF" };
+                let resp = egui::Area::new(egui::Id::new("w_alarm"))
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        glass_card_outlined(fill, dragging).show(ui, |ui| {
+                            ui.set_width(rail_w - 28.0);
+                            ui.horizontal(|ui| {
+                                draw_alarm_dial(ui, disp_h, disp_m, armed, ringing);
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}  ALARM", icons::TIMER))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::from_rgba_unmultiplied(
+                                                    125, 211, 252, 240,
+                                                )),
+                                        );
+                                        if mini_btn(ui, on_lbl, reveal) {
+                                            self.alarm.toggle_enabled();
+                                        }
+                                        if mini_btn(ui, repeat_lbl, reveal) {
+                                            self.alarm.toggle_repeat();
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(&status_lbl)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if mini_btn(ui, "H-", reveal) {
+                                            self.alarm.step_hours(-1);
+                                        }
+                                        if mini_btn(ui, "H+", reveal) {
+                                            self.alarm.step_hours(1);
+                                        }
+                                        if mini_btn(ui, "-5m", reveal) {
+                                            self.alarm.step_minutes(-5);
+                                        }
+                                        if mini_btn(ui, "+5m", reveal) {
+                                            self.alarm.step_minutes(5);
+                                        }
+                                        if mini_btn(ui, "+1m", reveal) {
+                                            self.alarm.step_minutes(1);
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                    });
+                self.card_rects.insert(id, resp.response.rect);
+                self.drag_rects
+                    .insert("alarm".to_owned(), resp.response.rect);
+                if !widget_positions.contains_key("alarm") {
                     rail_y += resp.response.rect.height() + 8.0;
                 }
             }
@@ -2158,13 +2449,21 @@ impl WidgetState {
             self.draw_doc_viewer(ctx, screen);
         }
 
-        // 4d. Full-Screen Flashing Timer Alarm Overlay (tap anywhere to clear audio + flash)
-        if self.timer.is_finished() {
+        // 4d. Full-Screen Flashing Timer / Clock Alarm Overlay (tap anywhere to silence; Snooze +5m for alarm)
+        let timer_alarm = self.timer.is_finished();
+        let clock_alarm = self.alarm.is_ringing();
+        if timer_alarm || clock_alarm {
             let phase = (self.alarm_flash_t0.elapsed().as_secs_f32() * 4.5).sin() * 0.5 + 0.5;
             let bg_a = (130.0 + 95.0 * phase) as u8;
             let r = (185.0 + 55.0 * phase) as u8;
             let g = (25.0 + 35.0 * phase) as u8;
             let mut clear_alarm = false;
+            let mut snooze_alarm = false;
+            let headline = if clock_alarm {
+                format!("{}  ALARM  {}", icons::TIMER, self.alarm.formatted_time())
+            } else {
+                format!("{}  TIME'S UP!", icons::TIMER)
+            };
             egui::Area::new(egui::Id::new("w_timer_alarm_flash"))
                 .fixed_pos(Pos2::ZERO)
                 .order(egui::Order::Foreground)
@@ -2176,25 +2475,64 @@ impl WidgetState {
                         Color32::from_rgba_unmultiplied(r, g, 20, bg_a),
                     );
                     ui.painter().text(
-                        Pos2::new(w * 0.5, h * 0.42),
+                        Pos2::new(w * 0.5, h * 0.40),
                         Align2::CENTER_CENTER,
-                        format!("{}  TIME'S UP!", icons::TIMER),
-                        egui::FontId::proportional(92.0),
+                        headline,
+                        egui::FontId::proportional(84.0),
                         Color32::WHITE,
                     );
                     ui.painter().text(
-                        Pos2::new(w * 0.5, h * 0.58),
+                        Pos2::new(w * 0.5, h * 0.55),
                         Align2::CENTER_CENTER,
                         "Tap anywhere to silence alarm",
                         egui::FontId::proportional(34.0),
                         Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                     );
-                    if resp.clicked() {
+                    if clock_alarm {
+                        let snooze_rect = Rect::from_center_size(
+                            Pos2::new(w * 0.5, h * 0.70),
+                            Vec2::new(280.0, 68.0),
+                        );
+                        ui.painter().rect_filled(
+                            snooze_rect,
+                            Rounding::same(34.0),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 215),
+                        );
+                        ui.painter().rect_stroke(
+                            snooze_rect,
+                            Rounding::same(34.0),
+                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                        );
+                        ui.painter().text(
+                            snooze_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Snooze +5 min",
+                            egui::FontId::proportional(28.0),
+                            Color32::WHITE,
+                        );
+                        let snooze_resp = ui.interact(
+                            snooze_rect,
+                            egui::Id::new("w_alarm_snooze_btn"),
+                            Sense::click(),
+                        );
+                        if snooze_resp.clicked() {
+                            snooze_alarm = true;
+                        } else if resp.clicked() {
+                            clear_alarm = true;
+                        }
+                    } else if resp.clicked() {
                         clear_alarm = true;
                     }
                 });
-            if clear_alarm {
-                self.timer.reset();
+            if snooze_alarm {
+                self.alarm.snooze(&now_local, 5);
+            } else if clear_alarm {
+                if timer_alarm {
+                    self.timer.reset();
+                }
+                if clock_alarm {
+                    self.alarm.dismiss();
+                }
             }
         }
 
@@ -3887,5 +4225,46 @@ mod tests {
         assert_eq!(ws.pending_disable_key.as_deref(), Some("moon"));
         assert!(!ws.drag_just_finished);
         assert!(!ws.drag_over_trash);
+    }
+
+    #[test]
+    fn clock_alarm_triggers_once_snoozes_and_dismisses() {
+        let mut alarm = ClockAlarm {
+            hour: 7,
+            minute: 30,
+            enabled: true,
+            repeat_daily: false,
+            ringing: false,
+            snooze_until: None,
+            last_fired_key: None,
+            save_path: PathBuf::from("/tmp/pf_test_alarm_nonexistent.json"),
+        };
+        let off = FixedOffset::west_opt(6 * 3600).unwrap();
+        let t_before = DateTime::from_timestamp(1_765_718_940, 0)
+            .unwrap()
+            .with_timezone(&off);
+        alarm.poll(&t_before);
+        assert!(!alarm.is_ringing());
+
+        let t_exact = t_before + chrono::Duration::minutes(1);
+        alarm.hour = t_exact.hour() as u8;
+        alarm.minute = t_exact.minute() as u8;
+        alarm.poll(&t_exact);
+        assert!(alarm.is_ringing());
+        assert!(!alarm.enabled, "one-shot alarm should disarm after firing");
+
+        // Snooze 5 minutes -> silences now, rings at +5m
+        alarm.snooze(&t_exact, 5);
+        assert!(!alarm.is_ringing());
+        alarm.poll(&t_exact);
+        assert!(!alarm.is_ringing(), "must not re-trigger in the same minute");
+
+        let t_snooze = t_exact + chrono::Duration::minutes(5);
+        alarm.poll(&t_snooze);
+        assert!(alarm.is_ringing());
+
+        alarm.dismiss();
+        assert!(!alarm.is_ringing());
+        let _ = fs::remove_file("/tmp/pf_test_alarm_nonexistent.json");
     }
 }

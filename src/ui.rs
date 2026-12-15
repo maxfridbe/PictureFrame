@@ -1231,6 +1231,9 @@ fn draw_tab_display(
         pill_toggle(ui, "Timer", w.timer_widget, || {
             w.timer_widget = !w.timer_widget
         });
+        pill_toggle(ui, "Alarm", w.alarm_widget, || {
+            w.alarm_widget = !w.alarm_widget
+        });
         pill_toggle(ui, "Upcoming", w.upcoming, || w.upcoming = !w.upcoming);
         pill_toggle(ui, "System", w.system_widget, || {
             w.system_widget = !w.system_widget

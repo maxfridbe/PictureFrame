@@ -456,6 +456,59 @@ pub fn draw_timer_dial(ui: &mut egui::Ui, remaining: u64, total: u64, finished: 
     );
 }
 
+/// Renders a circular 64x64 alarm clock dial matching [`draw_timer_dial`].
+pub fn draw_alarm_dial(
+    ui: &mut egui::Ui,
+    hour: u8,
+    minute: u8,
+    enabled: bool,
+    ringing: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let r = 27.0_f32;
+
+    let ring_col = if ringing {
+        Color32::from_rgb(239, 68, 68)
+    } else if enabled {
+        Color32::from_rgb(56, 189, 248)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+    };
+    p.circle_stroke(c, r, Stroke::new(5.0_f32, ring_col));
+
+    let h12 = match hour % 12 {
+        0 => 12,
+        n => n,
+    };
+    let ampm = if hour < 12 { "AM" } else { "PM" };
+    if ringing {
+        p.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            "RING!",
+            egui::FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+    } else {
+        p.text(
+            Pos2::new(c.x, c.y - 6.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{h12}:{minute:02}"),
+            egui::FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+        p.text(
+            Pos2::new(c.x, c.y + 9.0),
+            egui::Align2::CENTER_CENTER,
+            ampm,
+            egui::FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(226, 232, 240, 220),
+        );
+    }
+}
+
 /// Shared download progress and result for the fullscreen high-res GOES East inspector.
 #[derive(Default)]
 struct HiResShared {

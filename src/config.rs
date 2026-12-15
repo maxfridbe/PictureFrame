@@ -245,6 +245,9 @@ pub struct WidgetToggles {
     /// Interactive countdown timer widget.
     #[serde(default = "default_true")]
     pub timer_widget: bool,
+    /// Interactive daily/one-shot alarm clock widget.
+    #[serde(default = "default_true")]
+    pub alarm_widget: bool,
     /// Live System/Thermal widget in the right rail.
     pub system_widget: bool,
     /// Live astronomical Moon Phase widget in the right rail.
@@ -313,6 +316,7 @@ impl Default for WidgetToggles {
             weather_widget: true,
             radio_widget: true,
             timer_widget: true,
+            alarm_widget: true,
             system_widget: true,
             moon_widget: true,
             goes_east: true,
