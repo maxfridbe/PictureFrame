@@ -306,8 +306,8 @@ impl RadioPlayer {
             // HTMLAudioElement (browser plays the MP3 stream directly).
             let url = take_pending_radio_url().unwrap_or_else(|| url.to_owned());
             let vol = self.volume_pct.load(Ordering::Relaxed);
-            web_audio_set(Some(&url), vol);
-            let _ = (url_owned, stop, vol, status);
+            web_audio_set(Some(&url), vol, Some(status));
+            let _ = (url_owned, stop);
         }
     }
 }
@@ -331,6 +331,8 @@ fn send_android_volume_key(_keycode: i32) {}
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static AUDIO: std::cell::RefCell<Option<web_sys::HtmlAudioElement>> =
+        const { std::cell::RefCell::new(None) };
+    static WEB_STATUS: std::cell::RefCell<Option<Arc<Mutex<RadioStatus>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -366,6 +368,10 @@ fn audio_element() -> Option<web_sys::HtmlAudioElement> {
         let el = document.create_element("audio").ok()?;
         let audio = el.dyn_into::<web_sys::HtmlAudioElement>().ok()?;
         audio.set_preload("none");
+        // Suppress Referer (SomaFM returns 403 text/html when a cross-origin Referer is sent,
+        // which Firefox OpaqueResponseBlocking blocks) and opt into CORS (SomaFM sends ACAO: *).
+        let _ = audio.set_attribute("referrerpolicy", "no-referrer");
+        audio.set_cross_origin(Some("anonymous"));
 
         // Attach reusable (non-once) listeners once for the lifetime of the shared element.
         let err_cb = wasm_bindgen::prelude::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(
@@ -378,6 +384,14 @@ fn audio_element() -> Option<web_sys::HtmlAudioElement> {
                         err.code() as i32,
                         err.message()
                     );
+                    WEB_STATUS.with(|s| {
+                        if let Some(arc) = s.borrow().as_ref()
+                            && let Ok(mut st) = arc.lock()
+                        {
+                            st.playing = false;
+                            st.state_text = format!("Err ({})", err.code() as i32);
+                        }
+                    });
                 }
             },
         );
@@ -390,6 +404,14 @@ fn audio_element() -> Option<web_sys::HtmlAudioElement> {
         let playing_cb = wasm_bindgen::prelude::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(
             move |_: wasm_bindgen::JsValue| {
                 log::info!("Web radio audio playing");
+                WEB_STATUS.with(|s| {
+                    if let Some(arc) = s.borrow().as_ref()
+                        && let Ok(mut st) = arc.lock()
+                    {
+                        st.playing = true;
+                        st.state_text = "Live • 128k".to_owned();
+                    }
+                });
             },
         );
         let _ = audio.add_event_listener_with_callback(
@@ -405,7 +427,16 @@ fn audio_element() -> Option<web_sys::HtmlAudioElement> {
 
 /// Web playback: starts/pauses the HTMLAudioElement and mirrors the volume.
 #[cfg(target_arch = "wasm32")]
-fn web_audio_set(url: Option<&str>, volume_pct: u32) {
+fn web_audio_set(
+    url: Option<&str>,
+    volume_pct: u32,
+    status: Option<Arc<Mutex<RadioStatus>>>,
+) {
+    if let Some(st) = status {
+        WEB_STATUS.with(|cell| {
+            *cell.borrow_mut() = Some(st);
+        });
+    }
     let Some(audio) = audio_element() else { return };
     audio.set_volume((volume_pct as f64 / 100.0).clamp(0.0, 1.0));
     match url {
