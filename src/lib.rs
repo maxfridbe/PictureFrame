@@ -7,6 +7,9 @@
 /// `yy.mmdd.00-dev` for local builds (see `scripts/version.sh`).
 pub const APP_VERSION: &str = env!("PF_VERSION");
 
+#[cfg(all(target_os = "android", feature = "kitkat"))]
+mod kitkat_compat;
+
 mod calendar_dates;
 mod calendar_ui;
 mod config;

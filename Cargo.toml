@@ -14,7 +14,10 @@ path = "src/bin/picture-frame.rs"
 required-features = ["linux"]
 
 [features]
+default = ["motion-photos"]
+motion-photos = ["dep:openh264"]
 linux = ["dep:winit", "dep:glutin", "dep:glutin-winit", "dep:raw-window-handle"]
+kitkat = []
 
 [dependencies]
 anyhow = "1.0"
@@ -103,7 +106,7 @@ wasm-bindgen-futures = "0.4"
 hayro = "0.10"
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 mp4 = "0.14"
-openh264 = "0.9"
+openh264 = { version = "0.9", optional = true }
 rand = "0.8"
 rqs_lib = { path = "crates/rqs_lib" }
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync"] }

@@ -222,7 +222,7 @@ fn play_mp4_once(
     stop: &AtomicBool,
     frame_slot: &Mutex<Option<MotionFrame>>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", not(feature = "kitkat")))]
     {
         match android_mediacodec::play_mp4_once(mp4_path, stop, frame_slot) {
             Ok(()) => return Ok(()),
@@ -234,13 +234,21 @@ fn play_mp4_once(
             }
         }
     }
-    play_mp4_once_openh264(mp4_path, stop, frame_slot)
+    #[cfg(feature = "motion-photos")]
+    {
+        play_mp4_once_openh264(mp4_path, stop, frame_slot)
+    }
+    #[cfg(not(feature = "motion-photos"))]
+    {
+        let _ = (mp4_path, stop, frame_slot);
+        Err("motion photo video decoding disabled in this build".to_owned())
+    }
 }
 
 /// Converts a YUV420 frame (NV12 semi-planar when `semi_planar == true`, or I420 planar when `false`)
 /// into tightly packed RGBA8 pixels, optionally 2x-downscaling large frames and applying display rotation.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "android", not(feature = "kitkat"))), allow(dead_code))]
 fn yuv420_to_rgba(
     buf: &[u8],
     width: usize,
@@ -328,7 +336,7 @@ fn yuv420_to_rgba(
 }
 
 /// Hardware-accelerated Android NDK `libmediandk.so` video decoder (HEVC/H.265, H.264, VP8, VP9).
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", not(feature = "kitkat")))]
 mod android_mediacodec {
     use super::{MotionFrame, yuv420_to_rgba};
     use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
@@ -685,7 +693,7 @@ mod android_mediacodec {
 }
 
 /// Pure-Rust H.264 fallback decoder (used on desktop Linux and as Android fallback).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "motion-photos"))]
 fn play_mp4_once_openh264(
     mp4_path: &Path,
     stop: &AtomicBool,
