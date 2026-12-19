@@ -570,7 +570,7 @@ fn stream_mp3_to_aaudio(
             raw_samples.to_vec()
         };
         let num_frames = (scaled.len() as i32) / channels;
-        if let Some(out) = output.as_ref() {
+        if let Some(out) = output.as_mut() {
             out.write_i16(&scaled, num_frames, channels, stop);
         }
     }
@@ -578,23 +578,373 @@ fn stream_mp3_to_aaudio(
     Ok(())
 }
 
-/// Dynamic FFI handle to Android's `libaaudio.so` output stream.
+/// Dynamic Android audio output stream (`libaaudio.so` on API 26+, `libOpenSLES.so` fallback on API 19–25).
 #[cfg(not(target_arch = "wasm32"))]
-struct AAudioOut {
-    stream: *mut c_void,
-    fn_write: unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32,
-    fn_stop: unsafe extern "C" fn(*mut c_void) -> i32,
-    fn_close: unsafe extern "C" fn(*mut c_void) -> i32,
+enum AAudioOut {
+    AAudio {
+        stream: *mut c_void,
+        fn_write: unsafe extern "C" fn(*mut c_void, *const c_void, i32, i64) -> i32,
+        fn_stop: unsafe extern "C" fn(*mut c_void) -> i32,
+        fn_close: unsafe extern "C" fn(*mut c_void) -> i32,
+    },
+    OpenSlEs(OpenSlEsOut),
+}
+
+/// Number of rotating PCM buffers queued to OpenSL ES (enough to prevent underruns on KitKat).
+#[cfg(not(target_arch = "wasm32"))]
+const OPENSL_RING_SLOTS: usize = 8;
+
+/// Dynamic FFI handle to Android's `libOpenSLES.so` output stream (Android 4.4–7.1 fallback).
+#[cfg(not(target_arch = "wasm32"))]
+struct OpenSlEsOut {
+    engine_obj: *mut *const *const c_void,
+    mix_obj: *mut *const *const c_void,
+    player_obj: *mut *const *const c_void,
+    play_itf: *mut *const *const c_void,
+    bq_itf: *mut *const *const c_void,
+    ring: [Vec<i16>; OPENSL_RING_SLOTS],
+    next_slot: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OpenSlEsOut {
+    /// Opens and starts an OpenSL ES `PCM_I16` output player via `dlopen("libOpenSLES.so")`.
+    fn open(sample_rate: i32, channels: i32) -> Result<Self> {
+        #[repr(C)]
+        struct SlDataLocatorAndroidSimpleBufferQueue {
+            locator_type: u32,
+            num_buffers: u32,
+        }
+        #[repr(C)]
+        struct SlDataFormatPcm {
+            format_type: u32,
+            num_channels: u32,
+            samples_per_sec: u32,
+            bits_per_sample: u32,
+            container_size: u32,
+            channel_mask: u32,
+            endianness: u32,
+        }
+        #[repr(C)]
+        struct SlDataLocatorOutputMix {
+            locator_type: u32,
+            output_mix: *mut c_void,
+        }
+        #[repr(C)]
+        struct SlDataSource {
+            locator: *mut c_void,
+            format: *mut c_void,
+        }
+        #[repr(C)]
+        struct SlDataSink {
+            locator: *mut c_void,
+            format: *mut c_void,
+        }
+
+        // OpenSL ES numeric constants verified against Android NDK `SLES/OpenSLES*.h`.
+        const SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE: u32 = 0x8000_07BD;
+        const SL_DATALOCATOR_OUTPUTMIX: u32 = 0x0000_0004;
+        const SL_DATAFORMAT_PCM: u32 = 0x0000_0002;
+        const SL_PCMSAMPLEFORMAT_FIXED_16: u32 = 0x0010;
+        const SL_SPEAKER_FRONT_LEFT: u32 = 0x0000_0001;
+        const SL_SPEAKER_FRONT_RIGHT: u32 = 0x0000_0002;
+        const SL_SPEAKER_FRONT_CENTER: u32 = 0x0000_0004;
+        const SL_BYTEORDER_LITTLEENDIAN: u32 = 0x0000_0002;
+        const SL_PLAYSTATE_PLAYING: u32 = 0x0000_0003;
+        const SL_BOOLEAN_FALSE: u32 = 0;
+        const SL_BOOLEAN_TRUE: u32 = 1;
+
+        // SAFETY: `libOpenSLES.so` is a standard Android system library since API 9.
+        let lib = unsafe { dlopen(c"libOpenSLES.so".as_ptr(), RTLD_NOW) };
+        if lib.is_null() {
+            bail!("neither libaaudio.so nor libOpenSLES.so available");
+        }
+
+        type SlObj = *mut *const *const c_void;
+        type SlCreateEngineFn = unsafe extern "C" fn(
+            *mut SlObj,
+            u32,
+            *const c_void,
+            u32,
+            *const *const c_void,
+            *const u32,
+        ) -> u32;
+        type SlRealizeFn = unsafe extern "C" fn(SlObj, u32) -> u32;
+        type SlGetInterfaceFn = unsafe extern "C" fn(SlObj, *const c_void, *mut SlObj) -> u32;
+        type SlDestroyFn = unsafe extern "C" fn(SlObj);
+        type SlCreateOutputMixFn =
+            unsafe extern "C" fn(SlObj, *mut SlObj, u32, *const *const c_void, *const u32) -> u32;
+        type SlCreateAudioPlayerFn = unsafe extern "C" fn(
+            SlObj,
+            *mut SlObj,
+            *mut SlDataSource,
+            *mut SlDataSink,
+            u32,
+            *const *const c_void,
+            *const u32,
+        ) -> u32;
+        type SlSetPlayStateFn = unsafe extern "C" fn(SlObj, u32) -> u32;
+
+        // SAFETY: Resolving standard OpenSL ES entry point and interface ID globals.
+        let (sl_create_engine, iid_engine, iid_play, iid_bq) = unsafe {
+            let p_create = dlsym(lib, c"slCreateEngine".as_ptr());
+            let p_eng = dlsym(lib, c"SL_IID_ENGINE".as_ptr());
+            let p_play = dlsym(lib, c"SL_IID_PLAY".as_ptr());
+            let p_bq = dlsym(lib, c"SL_IID_ANDROIDSIMPLEBUFFERQUEUE".as_ptr());
+            if p_create.is_null() || p_eng.is_null() || p_play.is_null() || p_bq.is_null() {
+                bail!("missing required OpenSL ES symbols");
+            }
+            (
+                std::mem::transmute::<*mut c_void, SlCreateEngineFn>(p_create),
+                *(p_eng as *const *const c_void),
+                *(p_play as *const *const c_void),
+                *(p_bq as *const *const c_void),
+            )
+        };
+
+        // Helper to invoke `SLObjectItf_->Realize` (slot 0), `GetInterface` (slot 3), `Destroy` (slot 6).
+        let obj_realize = |obj: SlObj| -> u32 {
+            // SAFETY: `obj` is a valid realized/created `SLObjectItf` double pointer.
+            unsafe {
+                let f: SlRealizeFn = std::mem::transmute(*(*obj).add(0));
+                f(obj, SL_BOOLEAN_FALSE)
+            }
+        };
+        let obj_get_iface = |obj: SlObj, iid: *const c_void, out: &mut SlObj| -> u32 {
+            // SAFETY: `obj` is a realized `SLObjectItf`; slot 3 is `GetInterface`.
+            unsafe {
+                let f: SlGetInterfaceFn = std::mem::transmute(*(*obj).add(3));
+                f(obj, iid, out)
+            }
+        };
+        let obj_destroy = |obj: SlObj| {
+            if !obj.is_null() {
+                // SAFETY: `obj` is a valid `SLObjectItf`; slot 6 is `Destroy`.
+                unsafe {
+                    let f: SlDestroyFn = std::mem::transmute(*(*obj).add(6));
+                    f(obj);
+                }
+            }
+        };
+
+        let mut engine_obj: SlObj = std::ptr::null_mut();
+        // SAFETY: Creating OpenSL ES engine with default options.
+        let rc = unsafe {
+            sl_create_engine(
+                &mut engine_obj,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 || engine_obj.is_null() {
+            bail!("slCreateEngine failed: {rc}");
+        }
+        if obj_realize(engine_obj) != 0 {
+            obj_destroy(engine_obj);
+            bail!("OpenSL engine Realize failed");
+        }
+        let mut engine_itf: SlObj = std::ptr::null_mut();
+        if obj_get_iface(engine_obj, iid_engine, &mut engine_itf) != 0 || engine_itf.is_null() {
+            obj_destroy(engine_obj);
+            bail!("OpenSL GetInterface(ENGINE) failed");
+        }
+
+        let mut mix_obj: SlObj = std::ptr::null_mut();
+        // SAFETY: `engine_itf` is a valid `SLEngineItf`; slot 7 is `CreateOutputMix`.
+        let rc = unsafe {
+            let f: SlCreateOutputMixFn = std::mem::transmute(*(*engine_itf).add(7));
+            f(engine_itf, &mut mix_obj, 0, std::ptr::null(), std::ptr::null())
+        };
+        if rc != 0 || mix_obj.is_null() || obj_realize(mix_obj) != 0 {
+            obj_destroy(mix_obj);
+            obj_destroy(engine_obj);
+            bail!("OpenSL CreateOutputMix failed: {rc}");
+        }
+
+        let ch = channels.clamp(1, 2) as u32;
+        let channel_mask = if ch == 1 {
+            SL_SPEAKER_FRONT_CENTER
+        } else {
+            SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT
+        };
+        let mut loc_bq = SlDataLocatorAndroidSimpleBufferQueue {
+            locator_type: SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE,
+            num_buffers: OPENSL_RING_SLOTS as u32,
+        };
+        let mut fmt_pcm = SlDataFormatPcm {
+            format_type: SL_DATAFORMAT_PCM,
+            num_channels: ch,
+            samples_per_sec: (sample_rate.max(8_000) as u32).saturating_mul(1000),
+            bits_per_sample: SL_PCMSAMPLEFORMAT_FIXED_16,
+            container_size: SL_PCMSAMPLEFORMAT_FIXED_16,
+            channel_mask,
+            endianness: SL_BYTEORDER_LITTLEENDIAN,
+        };
+        let mut src = SlDataSource {
+            locator: (&mut loc_bq as *mut SlDataLocatorAndroidSimpleBufferQueue).cast::<c_void>(),
+            format: (&mut fmt_pcm as *mut SlDataFormatPcm).cast::<c_void>(),
+        };
+        let mut loc_mix = SlDataLocatorOutputMix {
+            locator_type: SL_DATALOCATOR_OUTPUTMIX,
+            output_mix: mix_obj.cast::<c_void>(),
+        };
+        let mut sink = SlDataSink {
+            locator: (&mut loc_mix as *mut SlDataLocatorOutputMix).cast::<c_void>(),
+            format: std::ptr::null_mut(),
+        };
+        let req_ids = [iid_bq];
+        let req_flags = [SL_BOOLEAN_TRUE];
+        let mut player_obj: SlObj = std::ptr::null_mut();
+        // SAFETY: `engine_itf` is valid; slot 2 is `CreateAudioPlayer`.
+        let rc = unsafe {
+            let f: SlCreateAudioPlayerFn = std::mem::transmute(*(*engine_itf).add(2));
+            f(
+                engine_itf,
+                &mut player_obj,
+                &mut src,
+                &mut sink,
+                1,
+                req_ids.as_ptr(),
+                req_flags.as_ptr(),
+            )
+        };
+        if rc != 0 || player_obj.is_null() || obj_realize(player_obj) != 0 {
+            obj_destroy(player_obj);
+            obj_destroy(mix_obj);
+            obj_destroy(engine_obj);
+            bail!("OpenSL CreateAudioPlayer failed: {rc}");
+        }
+
+        let mut play_itf: SlObj = std::ptr::null_mut();
+        let mut bq_itf: SlObj = std::ptr::null_mut();
+        if obj_get_iface(player_obj, iid_play, &mut play_itf) != 0
+            || obj_get_iface(player_obj, iid_bq, &mut bq_itf) != 0
+            || play_itf.is_null()
+            || bq_itf.is_null()
+        {
+            obj_destroy(player_obj);
+            obj_destroy(mix_obj);
+            obj_destroy(engine_obj);
+            bail!("OpenSL GetInterface(PLAY/BQ) failed");
+        }
+
+        // SAFETY: `play_itf` is a valid `SLPlayItf`; slot 0 is `SetPlayState`.
+        let rc = unsafe {
+            let f: SlSetPlayStateFn = std::mem::transmute(*(*play_itf).add(0));
+            f(play_itf, SL_PLAYSTATE_PLAYING)
+        };
+        if rc != 0 {
+            obj_destroy(player_obj);
+            obj_destroy(mix_obj);
+            obj_destroy(engine_obj);
+            bail!("OpenSL SetPlayState(PLAYING) failed: {rc}");
+        }
+
+        log::info!("Radio/Alarm opened OpenSL ES fallback ({sample_rate}Hz {ch}ch)");
+        Ok(Self {
+            engine_obj,
+            mix_obj,
+            player_obj,
+            play_itf,
+            bq_itf,
+            ring: std::array::from_fn(|_| Vec::new()),
+            next_slot: 0,
+        })
+    }
+
+    /// Enqueues interleaved `i16` PCM samples into the OpenSL ES buffer queue, waiting when full.
+    fn write_i16(&mut self, samples: &[i16], stop: &AtomicBool) {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SlBqState {
+            count: u32,
+            index: u32,
+        }
+        type SlObj = *mut *const *const c_void;
+        type SlEnqueueFn = unsafe extern "C" fn(SlObj, *const c_void, u32) -> u32;
+        type SlGetStateFn = unsafe extern "C" fn(SlObj, *mut SlBqState) -> u32;
+
+        if samples.is_empty() {
+            return;
+        }
+        // Wait until at least one buffer slot has been consumed by OpenSL ES.
+        while !stop.load(Ordering::Relaxed) {
+            let mut st = SlBqState::default();
+            // SAFETY: `self.bq_itf` is a valid `SLAndroidSimpleBufferQueueItf`; slot 2 is `GetState`.
+            let rc = unsafe {
+                let f: SlGetStateFn = std::mem::transmute(*(*self.bq_itf).add(2));
+                f(self.bq_itf, &mut st)
+            };
+            if rc != 0 {
+                log::warn!("OpenSL GetState returned {rc}");
+                return;
+            }
+            if (st.count as usize) < OPENSL_RING_SLOTS {
+                break;
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let slot = &mut self.ring[self.next_slot];
+        slot.clear();
+        slot.extend_from_slice(samples);
+        let byte_len = std::mem::size_of_val(slot.as_slice()) as u32;
+        // SAFETY: `slot` remains alive and untouched until `count < OPENSL_RING_SLOTS` wraps around.
+        let rc = unsafe {
+            let f: SlEnqueueFn = std::mem::transmute(*(*self.bq_itf).add(0));
+            f(self.bq_itf, slot.as_ptr().cast::<c_void>(), byte_len)
+        };
+        if rc != 0 {
+            log::warn!("OpenSL Enqueue returned {rc}");
+        }
+        self.next_slot = (self.next_slot + 1) % OPENSL_RING_SLOTS;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OpenSlEsOut {
+    fn drop(&mut self) {
+        type SlObj = *mut *const *const c_void;
+        type SlSetPlayStateFn = unsafe extern "C" fn(SlObj, u32) -> u32;
+        type SlClearFn = unsafe extern "C" fn(SlObj) -> u32;
+        type SlDestroyFn = unsafe extern "C" fn(SlObj);
+        const SL_PLAYSTATE_STOPPED: u32 = 0x0000_0001;
+
+        // SAFETY: Stop playback, clear queued buffers, and destroy OpenSL objects in reverse order
+        // before `self.ring` is dropped.
+        unsafe {
+            if !self.play_itf.is_null() {
+                let f: SlSetPlayStateFn = std::mem::transmute(*(*self.play_itf).add(0));
+                let _ = f(self.play_itf, SL_PLAYSTATE_STOPPED);
+            }
+            if !self.bq_itf.is_null() {
+                let f: SlClearFn = std::mem::transmute(*(*self.bq_itf).add(1));
+                let _ = f(self.bq_itf);
+            }
+            for obj in [self.player_obj, self.mix_obj, self.engine_obj] {
+                if !obj.is_null() {
+                    let f: SlDestroyFn = std::mem::transmute(*(*obj).add(6));
+                    f(obj);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl AAudioOut {
-    /// Opens and starts an `AAudio` stereo/mono `PCM_I16` output stream.
+    /// Opens and starts an `AAudio` stereo/mono `PCM_I16` output stream, falling back to
+    /// `libOpenSLES.so` on pre-Oreo Android devices (e.g. Android 4.4 KitKat).
     fn open(sample_rate: i32, channels: i32) -> Result<Self> {
         // SAFETY: `libaaudio.so` is a standard Android 8.1+ system library.
         let lib = unsafe { dlopen(c"libaaudio.so".as_ptr(), RTLD_NOW) };
         if lib.is_null() {
-            bail!("libaaudio.so unavailable");
+            return OpenSlEsOut::open(sample_rate, channels).map(Self::OpenSlEs);
         }
 
         macro_rules! load_fn {
@@ -704,7 +1054,7 @@ impl AAudioOut {
             bail!("AAudioStream_requestStart failed: {rc}");
         }
 
-        Ok(Self {
+        Ok(Self::AAudio {
             stream,
             fn_write,
             fn_stop,
@@ -712,29 +1062,36 @@ impl AAudioOut {
         })
     }
 
-    /// Writes interleaved `i16` PCM frames to the running AAudio stream, handling partial writes.
-    fn write_i16(&self, samples: &[i16], num_frames: i32, channels: i32, stop: &AtomicBool) {
-        let mut written = 0i32;
-        while written < num_frames && !stop.load(Ordering::Relaxed) {
-            let offset = (written * channels) as usize;
-            let remaining = num_frames - written;
-            // SAFETY: `self.stream` is valid and `samples[offset..]` holds `remaining * channels` i16s.
-            let rc = unsafe {
-                (self.fn_write)(
-                    self.stream,
-                    samples[offset..].as_ptr().cast::<c_void>(),
-                    remaining,
-                    AAUDIO_WRITE_TIMEOUT_NS,
-                )
-            };
-            if rc > 0 {
-                written += rc;
-            } else if rc == 0 {
-                thread::sleep(Duration::from_millis(5));
-            } else {
-                log::warn!("AAudioStream_write returned {rc}");
-                break;
+    /// Writes interleaved `i16` PCM frames to the running audio stream, handling partial writes.
+    fn write_i16(&mut self, samples: &[i16], num_frames: i32, channels: i32, stop: &AtomicBool) {
+        match self {
+            Self::AAudio {
+                stream, fn_write, ..
+            } => {
+                let mut written = 0i32;
+                while written < num_frames && !stop.load(Ordering::Relaxed) {
+                    let offset = (written * channels) as usize;
+                    let remaining = num_frames - written;
+                    // SAFETY: `stream` is valid and `samples[offset..]` holds `remaining * channels` i16s.
+                    let rc = unsafe {
+                        fn_write(
+                            *stream,
+                            samples[offset..].as_ptr().cast::<c_void>(),
+                            remaining,
+                            AAUDIO_WRITE_TIMEOUT_NS,
+                        )
+                    };
+                    if rc > 0 {
+                        written += rc;
+                    } else if rc == 0 {
+                        thread::sleep(Duration::from_millis(5));
+                    } else {
+                        log::warn!("AAudioStream_write returned {rc}");
+                        break;
+                    }
+                }
             }
+            Self::OpenSlEs(sl) => sl.write_i16(samples, stop),
         }
     }
 }
@@ -742,10 +1099,18 @@ impl AAudioOut {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for AAudioOut {
     fn drop(&mut self) {
-        // SAFETY: `self.stream` is owned by `self` and closed once on drop.
-        unsafe {
-            let _ = (self.fn_stop)(self.stream);
-            let _ = (self.fn_close)(self.stream);
+        if let Self::AAudio {
+            stream,
+            fn_stop,
+            fn_close,
+            ..
+        } = self
+        {
+            // SAFETY: `stream` is owned by `self` and closed once on drop.
+            unsafe {
+                let _ = fn_stop(*stream);
+                let _ = fn_close(*stream);
+            }
         }
     }
 }
@@ -782,8 +1147,8 @@ impl AlarmRinger {
                 let _ = std::process::Command::new("/system/xbin/su")
                     .args(["0", "media", "volume", "--stream", "3", "--set", "13"])
                     .status();
-                let Ok(out) = AAudioOut::open(44_100, 2) else {
-                    log::warn!("Timer alarm: failed to open AAudio");
+                let Ok(mut out) = AAudioOut::open(44_100, 2) else {
+                    log::warn!("Timer alarm: failed to open audio output");
                     return;
                 };
                 log::info!("Timer alarm: full audio ring started");

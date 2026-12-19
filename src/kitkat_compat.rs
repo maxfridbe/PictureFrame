@@ -16,6 +16,18 @@ use std::ffi::{c_int, c_long, c_void};
 /// C wrapper.
 const SYS_EPOLL_CREATE1: c_long = 357;
 
+/// Linux ARM EABI syscall number for `setsockopt` (`__NR_setsockopt = 294`).
+const SYS_SETSOCKOPT: c_long = 294;
+
+/// Socket option level `SOL_SOCKET` (`1`) on Linux ARM (`<asm-generic/socket.h>`).
+const SOL_SOCKET: c_int = 1;
+
+/// Socket option `SO_REUSEPORT` (`15`) on Linux ARM (`<asm-generic/socket.h>`).
+///
+/// Added in Linux 3.9; Android 4.4's Linux 3.4 kernel returns `ENOPROTOOPT` (92), which causes
+/// `mdns_sd` to skip network interfaces even though `SO_REUSEADDR` already succeeded.
+const SO_REUSEPORT: c_int = 15;
+
 /// Byte size of Bionic's `struct __sFILE` on 32-bit Android 4.4 (API 19).
 ///
 /// KitKat's `libc.so` exports `__sF[3]` (`stdin`, `stdout`, `stderr`) instead of the standalone
@@ -80,4 +92,37 @@ pub unsafe extern "C" fn dl_iterate_phdr(
     _data: *mut c_void,
 ) -> c_int {
     0
+}
+
+/// Intercepts `setsockopt` on Android 4.4 (Linux 3.4) to treat `SO_REUSEPORT` as a no-op.
+///
+/// Linux 3.4 predates `SO_REUSEPORT` (Linux 3.9), so `mdns_sd`'s `set_reuse_port(true)` fails
+/// with `ENOPROTOOPT` and skips binding mDNS sockets for Quick Share. Returning `0` for
+/// `SO_REUSEPORT` (while forwarding all other options directly to `SYS_setsockopt`) allows
+/// `SO_REUSEADDR`-based multicast mDNS to advertise Quick Share cleanly on KitKat.
+///
+/// # Safety
+/// Matches the C ABI of `setsockopt(int, int, int, const void *, socklen_t)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setsockopt(
+    sockfd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: u32,
+) -> c_int {
+    if level == SOL_SOCKET && optname == SO_REUSEPORT {
+        return 0;
+    }
+    // SAFETY: Arguments match Linux ARM EABI `SYS_setsockopt(294)` ABI verbatim.
+    unsafe {
+        syscall(
+            SYS_SETSOCKOPT,
+            sockfd as c_long,
+            level as c_long,
+            optname as c_long,
+            optval as c_long,
+            optlen as c_long,
+        ) as c_int
+    }
 }

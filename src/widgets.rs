@@ -1298,7 +1298,7 @@ impl WidgetState {
                 .fixed_pos(wx_pos)
                 .show(ctx, |ui| {
                     let frame_resp = glass_card_outlined(fill, dragging_this).show(ui, |ui| {
-                        ui.set_min_width(480.0);
+                        ui.set_min_width(if w < 1500.0 { 240.0 } else { 300.0 });
                         ui.label(
                             RichText::new(format!("WEATHER.GOV • {location_label}"))
                                 .size(12.0)
@@ -1399,7 +1399,7 @@ impl WidgetState {
                 .fixed_pos(lens_pos)
                 .show(ctx, |ui| {
                     glass_card_outlined(fill, dragging_this).show(ui, |ui| {
-                        ui.set_min_width(480.0);
+                        ui.set_min_width(if w < 1500.0 { 210.0 } else { 280.0 });
                         ui.label(
                             RichText::new("THROUGH YOUR LENS")
                                 .size(12.0)
@@ -1427,9 +1427,9 @@ impl WidgetState {
         }
 
         // 3. Right-side Individual Draggable Widgets (stack neatly by default, each draggable after 3s hold)
+        let rail_w = if w < 1500.0 { 285.0 } else { 320.0 };
         if toggles.right_rail {
-            let rail_w = 350.0;
-            let rail_x = (w - rail_w - 28.0).max(8.0);
+            let rail_x = (w - rail_w - 24.0).max(8.0);
             let mut rail_y = if toggles.top_bar { 102.0 } else { 36.0 };
 
             // 3a. Live Internet Radio Widget (stays lit while playing, with Vol- / Vol+)
@@ -1700,7 +1700,8 @@ impl WidgetState {
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
                         let frame_resp = glass_card_outlined(fill, dragging).show(ui, |ui| {
-                            ui.set_width(rail_w - 28.0);
+                            let dim = if w < 1500.0 { 164.0 } else { 204.0 };
+                            ui.set_width(dim + 12.0);
                             ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
                                 ui.label(
                                     RichText::new("GOES EAST • LIVE SATELLITE")
@@ -1710,7 +1711,6 @@ impl WidgetState {
                                 );
                                 ui.add_space(4.0);
                                 if let Some(tex) = self.satellites.goes_tex.as_ref() {
-                                    let dim = (rail_w - 36.0).min(210.0);
                                     ui.add(
                                         egui::Image::new((tex.id(), Vec2::splat(dim)))
                                             .rounding(Rounding::same(16.0)),
@@ -1773,7 +1773,8 @@ impl WidgetState {
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
                         glass_card_outlined(fill, dragging).show(ui, |ui| {
-                            ui.set_width(rail_w - 28.0);
+                            let dim = if w < 1500.0 { 164.0 } else { 204.0 };
+                            ui.set_width(dim + 12.0);
                             ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
                                 ui.label(
                                     RichText::new("HIMAWARI-8 • LIVE SATELLITE")
@@ -1783,7 +1784,6 @@ impl WidgetState {
                                 );
                                 ui.add_space(4.0);
                                 if let Some(tex) = self.satellites.himawari_tex.as_ref() {
-                                    let dim = (rail_w - 36.0).min(210.0);
                                     ui.add(
                                         egui::Image::new((tex.id(), Vec2::splat(dim)))
                                             .rounding(Rounding::same(16.0)),
@@ -1940,7 +1940,11 @@ impl WidgetState {
                     .map(|t| format!("{t:.0}°C"))
                     .unwrap_or_else(|| "—".to_owned());
                 let cpu_name = if cfg!(target_os = "android") {
-                    "RK3326".to_owned()
+                    match self.metrics.cpu_model.as_deref() {
+                        Some(m) if m.eq_ignore_ascii_case("sun8i") => "A33".to_owned(),
+                        Some(m) if !m.is_empty() && !m.contains("Generic") => shorten_cpu_name(m),
+                        _ => "RK3326".to_owned(),
+                    }
                 } else {
                     shorten_cpu_name(
                         self.metrics
@@ -1958,7 +1962,7 @@ impl WidgetState {
                                 let name_font = egui::FontId::proportional(15.0);
                                 let ram_font = egui::FontId::proportional(12.0);
                                 let ram_text = format!(
-                                    "RAM {}M / {}M",
+                                    "RAM {}M free / {}M",
                                     self.metrics.mem_free_mb, self.metrics.mem_total_mb
                                 );
                                 let temp_text = format!("{}  {temp_str}", icons::CHIP);
@@ -2023,7 +2027,7 @@ impl WidgetState {
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
                         glass_card_outlined(fill, dragging).show(ui, |ui| {
-                            ui.set_width(rail_w - 28.0);
+                            ui.set_width((rail_w - 28.0).min(235.0));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -2068,8 +2072,8 @@ impl WidgetState {
             // NOTE: on small web canvases the whole UI is scaled via egui
             // pixels_per_point (see pointer.rs web_ui_scale), so no
             // per-widget row shifting is needed here.
-            let row_y = if toggles.bottom_bar { h - 305.0 } else { h - 220.0 };
-            let card_w = ((w - LEFT_MARGIN - 405.0 - 24.0) / 3.0).clamp(250.0, 425.0);
+            let row_y = if toggles.bottom_bar { h - 285.0 } else { h - 196.0 };
+            let card_w = ((w - LEFT_MARGIN - rail_w - 72.0) / 3.0).clamp(185.0, 340.0);
             let dragging_up = self.drag_active_key.as_deref() == Some("upcoming");
             let up_pos = widget_positions
                 .get("upcoming")
@@ -4006,18 +4010,32 @@ fn read_system_metrics() -> SystemMetrics {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            let mut mem_avail_kb: Option<u64> = None;
+            let mut mem_free_kb = 0u64;
+            let mut buffers_kb = 0u64;
+            let mut cached_kb = 0u64;
             for line in meminfo.lines() {
+                let parse_kb = |val: &str| {
+                    val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                };
                 if let Some(val) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                    {
+                    if let Some(kb) = parse_kb(val) {
                         m.mem_total_mb = kb / 1024;
                     }
-                } else if let Some(val) = line.strip_prefix("MemAvailable:")
-                    && let Some(kb) = val.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    m.mem_free_mb = kb / 1024;
+                } else if let Some(val) = line.strip_prefix("MemAvailable:") {
+                    mem_avail_kb = parse_kb(val);
+                } else if let Some(val) = line.strip_prefix("MemFree:") {
+                    mem_free_kb = parse_kb(val).unwrap_or(0);
+                } else if let Some(val) = line.strip_prefix("Buffers:") {
+                    buffers_kb = parse_kb(val).unwrap_or(0);
+                } else if let Some(val) = line.strip_prefix("Cached:") {
+                    cached_kb = parse_kb(val).unwrap_or(0);
                 }
             }
+            // Linux < 3.14 (e.g. Android 4.4's 3.4 kernel) lacks `MemAvailable:`;
+            // sum `MemFree + Buffers + Cached` as the standard reclaimable fallback.
+            let avail_kb = mem_avail_kb.unwrap_or(mem_free_kb + buffers_kb + cached_kb);
+            m.mem_free_mb = avail_kb / 1024;
         }
         if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
             && let Some(model) = cpuinfo
@@ -4057,8 +4075,73 @@ fn clamp_rect_to_screen(r: Rect, screen: Rect, margin: f32) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), r.size())
 }
 
+/// Computes total pairwise overlap area (including `gap` padding) across all widget rects.
+fn total_overlap_area(items: &[(String, Rect, Pos2)], gap: f32) -> f32 {
+    let mut sum = 0.0_f32;
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            let a = items[i].1;
+            let b = items[j].1;
+            let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x) + gap;
+            let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y) + gap;
+            if ox > 0.5 && oy > 0.5 {
+                sum += ox * oy;
+            }
+        }
+    }
+    sum
+}
+
+/// Attempts to separate an overlapping pair `(a, b)` along either the Y or X axis within `screen`.
+fn try_separate_pair(
+    a: Rect,
+    b: Rect,
+    ox: f32,
+    oy: f32,
+    vertical: bool,
+    screen: Rect,
+    margin: f32,
+) -> (Rect, Rect, f32) {
+    if vertical {
+        let dir = if b.center().y >= a.center().y { 1.0 } else { -1.0 };
+        let b_try = clamp_rect_to_screen(b.translate(Vec2::new(0.0, dir * oy)), screen, margin);
+        let moved_b = (b_try.min.y - b.min.y).abs();
+        let rem = (oy - moved_b).max(0.0);
+        let a_try = if rem > 0.5 {
+            clamp_rect_to_screen(a.translate(Vec2::new(0.0, -dir * rem)), screen, margin)
+        } else {
+            a
+        };
+        let left_y = (rem - (a_try.min.y - a.min.y).abs()).max(0.0);
+        (a_try, b_try, left_y)
+    } else {
+        // When sliding horizontally out of a vertical stack, prefer moving inward toward screen center.
+        let dir = if (b.center().x - a.center().x).abs() < 4.0 {
+            if b.center().x > screen.center().x { -1.0 } else { 1.0 }
+        } else if b.center().x >= a.center().x {
+            1.0
+        } else {
+            -1.0
+        };
+        let b_try = clamp_rect_to_screen(b.translate(Vec2::new(dir * ox, 0.0)), screen, margin);
+        let moved_b = (b_try.min.x - b.min.x).abs();
+        let rem = (ox - moved_b).max(0.0);
+        let a_try = if rem > 0.5 {
+            clamp_rect_to_screen(a.translate(Vec2::new(-dir * rem, 0.0)), screen, margin)
+        } else {
+            a
+        };
+        let left_x = (rem - (a_try.min.x - a.min.x).abs()).max(0.0);
+        (a_try, b_try, left_x)
+    }
+}
+
 /// Automatically spaces out overlapping widget rectangles so every pair has at
 /// least `gap` logical pixels between them while staying clamped inside `screen`.
+///
+/// Falls back to the orthogonal axis when a stack is clamped against screen edges (e.g., on
+/// shorter `1366x768` displays), and only commits changes that strictly reduce total overlap
+/// area so saturated layouts never oscillate frame-to-frame.
 ///
 /// Returns only the widget keys whose top-left position changed by more than `1.0` px.
 fn resolve_widget_overlaps(
@@ -4083,6 +4166,14 @@ fn resolve_widget_overlaps(
             .then_with(|| a.0.cmp(&b.0))
     });
 
+    let initial_overlap = total_overlap_area(&items, gap);
+    if initial_overlap <= 0.5 {
+        return HashMap::new();
+    }
+    let mut best_overlap = initial_overlap;
+    let mut best_items = items.clone();
+
+    // Pass 1: standard pairwise relaxation along the minimum-overlap axis.
     for _ in 0..8 {
         let mut moved_any = false;
         for i in 0..items.len() {
@@ -4095,60 +4186,85 @@ fn resolve_widget_overlaps(
                     continue;
                 }
                 moved_any = true;
-                if oy <= ox {
-                    // Push vertically: move lower widget down first; if clamped by bottom
-                    // edge, push upper widget up by the remaining overlap.
-                    let dir = if b.center().y >= a.center().y { 1.0 } else { -1.0 };
-                    let b_try = clamp_rect_to_screen(
-                        b.translate(Vec2::new(0.0, dir * oy)),
-                        screen,
-                        margin,
-                    );
-                    let moved_b = (b_try.min.y - b.min.y).abs();
-                    let rem = (oy - moved_b).max(0.0);
-                    let a_try = if rem > 0.5 {
-                        clamp_rect_to_screen(
-                            a.translate(Vec2::new(0.0, -dir * rem)),
-                            screen,
-                            margin,
-                        )
-                    } else {
-                        a
-                    };
-                    items[i].1 = a_try;
-                    items[j].1 = b_try;
+                let prefer_vertical = oy <= ox;
+                let (a1, b1, rem1) =
+                    try_separate_pair(a, b, ox, oy, prefer_vertical, screen, margin);
+                if rem1 <= 0.5 {
+                    items[i].1 = a1;
+                    items[j].1 = b1;
                 } else {
-                    // Push horizontally: move right widget right first; if clamped by right
-                    // edge, push left widget left by the remaining overlap.
-                    let dir = if b.center().x >= a.center().x { 1.0 } else { -1.0 };
-                    let b_try = clamp_rect_to_screen(
-                        b.translate(Vec2::new(dir * ox, 0.0)),
-                        screen,
-                        margin,
-                    );
-                    let moved_b = (b_try.min.x - b.min.x).abs();
-                    let rem = (ox - moved_b).max(0.0);
-                    let a_try = if rem > 0.5 {
-                        clamp_rect_to_screen(
-                            a.translate(Vec2::new(-dir * rem, 0.0)),
-                            screen,
-                            margin,
-                        )
+                    let (a2, b2, rem2) =
+                        try_separate_pair(a, b, ox, oy, !prefer_vertical, screen, margin);
+                    if rem2 < rem1 {
+                        items[i].1 = a2;
+                        items[j].1 = b2;
                     } else {
-                        a
-                    };
-                    items[i].1 = a_try;
-                    items[j].1 = b_try;
+                        items[i].1 = a1;
+                        items[j].1 = b1;
+                    }
                 }
             }
         }
-        if !moved_any {
+        let cur_overlap = total_overlap_area(&items, gap);
+        if cur_overlap + 1.0 < best_overlap {
+            best_overlap = cur_overlap;
+            best_items = items.clone();
+        }
+        if !moved_any || cur_overlap <= 0.5 {
             break;
         }
     }
 
+    // Pass 2: if a stacked column overflowed the screen height (e.g. 1366x768), greedily
+    // spill remaining overlapping widgets onto the orthogonal axis whenever it strictly
+    // reduces global overlap area.
+    if best_overlap > 0.5 {
+        let mut spill = best_items.clone();
+        for _ in 0..8 {
+            let mut improved = false;
+            for i in 0..spill.len() {
+                for j in (i + 1)..spill.len() {
+                    let a = spill[i].1;
+                    let b = spill[j].1;
+                    let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x) + gap;
+                    let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y) + gap;
+                    if ox <= 0.5 || oy <= 0.5 {
+                        continue;
+                    }
+                    let base_total = total_overlap_area(&spill, gap);
+                    let mut best_pair = (a, b, base_total);
+                    for vertical in [false, true] {
+                        let (ta, tb, _) =
+                            try_separate_pair(a, b, ox, oy, vertical, screen, margin);
+                        spill[i].1 = ta;
+                        spill[j].1 = tb;
+                        let cand_total = total_overlap_area(&spill, gap);
+                        if cand_total + 1.0 < best_pair.2 {
+                            best_pair = (ta, tb, cand_total);
+                        }
+                    }
+                    spill[i].1 = best_pair.0;
+                    spill[j].1 = best_pair.1;
+                    if best_pair.2 + 1.0 < best_overlap {
+                        best_overlap = best_pair.2;
+                        best_items = spill.clone();
+                        improved = true;
+                    }
+                }
+            }
+            if !improved || best_overlap <= 0.5 {
+                break;
+            }
+        }
+    }
+
+    // Never emit jittering moves if total overlap could not actually be improved.
+    if best_overlap + 1.0 >= initial_overlap {
+        return HashMap::new();
+    }
+
     let mut out = HashMap::new();
-    for (key, rect, orig_min) in items {
+    for (key, rect, orig_min) in best_items {
         if (rect.min.x - orig_min.x).abs() > 1.0 || (rect.min.y - orig_min.y).abs() > 1.0 {
             out.insert(key, [rect.min.x, rect.min.y]);
         }
@@ -4214,6 +4330,36 @@ mod tests {
         let ly = moved.get("lens").map(|p| p[1]).unwrap_or(570.0);
         assert!(wy >= 8.0 && ly + 140.0 <= 720.0 - 7.5);
         assert!(ly >= wy + 140.0 + 11.5, "wy={wy}, ly={ly}");
+    }
+
+    #[test]
+    fn resolve_widget_overlaps_spills_horizontally_and_never_oscillates_on_768p() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1366.0, 768.0));
+        let mut rects = HashMap::new();
+        // Five tall widgets stacked in the right column exceeding 768px total height.
+        rects.insert("radio".to_owned(), Rect::from_min_size(Pos2::new(986.0, 20.0), Vec2::new(350.0, 140.0)));
+        rects.insert("timer".to_owned(), Rect::from_min_size(Pos2::new(986.0, 170.0), Vec2::new(350.0, 160.0)));
+        rects.insert("moon".to_owned(), Rect::from_min_size(Pos2::new(986.0, 310.0), Vec2::new(350.0, 180.0)));
+        rects.insert("alarm".to_owned(), Rect::from_min_size(Pos2::new(986.0, 440.0), Vec2::new(350.0, 180.0)));
+        rects.insert("goes_east".to_owned(), Rect::from_min_size(Pos2::new(986.0, 560.0), Vec2::new(350.0, 200.0)));
+
+        let mut stabilized = false;
+        for _ in 0..8 {
+            let moved = resolve_widget_overlaps(&rects, screen, 12.0);
+            if moved.is_empty() {
+                stabilized = true;
+                break;
+            }
+            for (k, [x, y]) in moved {
+                let sz = rects[&k].size();
+                rects.insert(k, Rect::from_min_size(Pos2::new(x, y), sz));
+            }
+        }
+        assert!(stabilized, "widgets must stabilize without frame-to-frame oscillation");
+        assert!(
+            rects.values().any(|r| r.min.x < 700.0),
+            "expected overflowing right column to spill left into open space: {rects:?}"
+        );
     }
 
     #[test]

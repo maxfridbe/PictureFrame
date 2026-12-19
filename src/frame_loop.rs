@@ -350,13 +350,20 @@ impl FrameState {
                 );
                 pointer_over_widget = ctx.is_pointer_over_area();
             });
-            // Vertices stay in design points (scale 1.0); the painter maps
-            // points -> pixels via `ppp` (u_screen_size = px / ppp).
-            let primitives = self.egui_ctx.tessellate(full_output.shapes, 1.0);
+            // Tessellate using `full_output.pixels_per_point` so font-atlas glyph
+            // quads (rasterized at `ppp`) map back to 1x logical points before the
+            // painter projects points -> physical pixels via `ppp`.
+            let primitives = self
+                .egui_ctx
+                .tessellate(full_output.shapes, full_output.pixels_per_point);
             for (id, delta) in &full_output.textures_delta.set {
                 painter.set_texture(*id, delta);
             }
-            painter.paint_primitives([width as u32, height as u32], ppp, &primitives);
+            painter.paint_primitives(
+                [width as u32, height as u32],
+                full_output.pixels_per_point,
+                &primitives,
+            );
             for id in &full_output.textures_delta.free {
                 painter.free_texture(*id);
             }
