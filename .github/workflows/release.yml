@@ -94,6 +94,17 @@ jobs:
           cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
           "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk"
 
+      - name: Build Android 4.4.2 KitKat APK (API 19, armv7-linux-androideabi)
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;25.2.9519653" >/dev/null
+          sed -i 's/^min_sdk_version = 21$/min_sdk_version = 19/' Cargo.toml
+          ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/25.2.9519653" \
+            RUSTFLAGS="-C link-arg=-Wl,--hash-style=both" \
+            cargo apk build --release --lib --target armv7-linux-androideabi --no-default-features --features kitkat
+          sed -i 's/^min_sdk_version = 19$/min_sdk_version = 21/' Cargo.toml
+          cp target/release/apk/frame_viewer.apk "PictureFrame-${{ steps.ver.outputs.version }}-kitkat.apk"
+          "${BUILD_TOOLS}/apksigner" verify "PictureFrame-${{ steps.ver.outputs.version }}-kitkat.apk"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -103,3 +114,4 @@ jobs:
           files: |
             PictureFrame-${{ steps.ver.outputs.version }}-armv7.apk
             PictureFrame-${{ steps.ver.outputs.version }}-armv8.apk
+            PictureFrame-${{ steps.ver.outputs.version }}-kitkat.apk

@@ -325,36 +325,60 @@ pub fn extract_youtube_url(text: &str) -> Option<String> {
     None
 }
 
-/// Launches a YouTube URL in NewPipe (`org.schabi.newpipe/.RouterActivity`) on Android,
-/// or the default browser on desktop Linux. No-op on wasm32.
+/// Launches a YouTube URL in NewPipe (`org.schabi.newpipe/.RouterActivity`), falling back to
+/// NewPipe Legacy (`org.schabi.newpipelegacy/.RouterActivity` on Android 4.4 KitKat) and then
+/// the default browser. Uses `xdg-open` on desktop Linux; no-op on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_youtube_in_newpipe(url: &str) {
     #[cfg(target_os = "android")]
     {
-        // Android 8.1 `am start` does not recognize `--activity-new-task`;
-        // `-f 0x10000000` is the universal `Intent.FLAG_ACTIVITY_NEW_TASK` flag.
-        let args = [
-            "0",
-            "am",
-            "start",
-            "-a",
-            "android.intent.action.VIEW",
-            "-d",
-            url,
-            "-n",
-            "org.schabi.newpipe/.RouterActivity",
-            "-f",
-            "0x10000000",
-        ];
-        if std::process::Command::new("/system/xbin/su")
-            .args(args)
-            .spawn()
-            .is_err()
-        {
-            let _ = std::process::Command::new("/system/bin/am")
-                .args(&args[2..])
-                .spawn();
-        }
+        let url_owned = url.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("youtube-launch".to_owned())
+            .spawn(move || {
+                // Android 8.1 / 4.4 `am start` does not recognize `--activity-new-task`;
+                // `-f 0x10000000` is the universal `Intent.FLAG_ACTIVITY_NEW_TASK` flag.
+                let targets: &[Option<&str>] = &[
+                    Some("org.schabi.newpipe/.RouterActivity"),
+                    Some("org.schabi.newpipelegacy/.RouterActivity"),
+                    None,
+                ];
+                for component in targets {
+                    let mut args: Vec<&str> = vec![
+                        "0",
+                        "am",
+                        "start",
+                        "-a",
+                        "android.intent.action.VIEW",
+                        "-d",
+                        &url_owned,
+                        "-f",
+                        "0x10000000",
+                    ];
+                    if let Some(cmp) = component {
+                        args.push("-n");
+                        args.push(cmp);
+                    }
+                    let out = std::process::Command::new("/system/xbin/su")
+                        .args(&args)
+                        .output()
+                        .or_else(|_| {
+                            std::process::Command::new("/system/bin/am")
+                                .args(&args[2..])
+                                .output()
+                        });
+                    if let Ok(o) = out {
+                        let stdout = String::from_utf8_lossy(&o.stdout);
+                        let stderr = String::from_utf8_lossy(&o.stderr);
+                        if o.status.success()
+                            && !stdout.contains("Error:")
+                            && !stderr.contains("Error:")
+                        {
+                            return;
+                        }
+                    }
+                }
+            });
     }
     #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
     {
