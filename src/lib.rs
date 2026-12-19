@@ -9,6 +9,8 @@ pub const APP_VERSION: &str = env!("PF_VERSION");
 
 #[cfg(all(target_os = "android", feature = "kitkat"))]
 mod kitkat_compat;
+#[cfg(any(test, all(target_os = "android", feature = "kitkat")))]
+mod kitkat_updater;
 
 mod calendar_dates;
 mod calendar_ui;
@@ -416,6 +418,8 @@ pub fn android_main(app: AndroidApp) {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
     alog("Starting FrameViewer (Rust GLES2 picture frame)");
+    #[cfg(all(target_os = "android", feature = "kitkat"))]
+    kitkat_updater::start_background_loop();
 
     let config_dir = app
         .internal_data_path()

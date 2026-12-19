@@ -1810,6 +1810,30 @@ fn draw_tab_device(
             .size(13.0)
             .color(TEXT_MUTED),
     );
+    #[cfg(all(target_os = "android", feature = "kitkat"))]
+    {
+        ui.add_space(6.0);
+        let (busy, upd_msg) = crate::kitkat_updater::status_snapshot();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(upd_msg)
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if flat_btn(
+                    ui,
+                    if busy { "Updating..." } else { "Check Updates" },
+                    if busy { BG_CONTROL } else { BG_SELECTED },
+                    136.0,
+                    32.0,
+                ) && !busy
+                {
+                    crate::kitkat_updater::trigger_manual_check();
+                }
+            });
+        });
+    }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         for preset in [
